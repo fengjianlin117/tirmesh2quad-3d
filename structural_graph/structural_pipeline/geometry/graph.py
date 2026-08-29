@@ -1,0 +1,1131 @@
+"""Geometry-only Structural Graph extraction.
+
+The implementation is deterministic and deliberately conservative: a
+dihedral over-segmentation is followed by area-weighted primitive fitting,
+validity-controlled patch merging, and graph tracing on real mesh edges.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import shutil
+import tempfile
+from typing import Any, Iterable
+
+import numpy as np
+from scipy.optimize import least_squares
+
+from ..core.io import ensure_new_output, rename_directory_noreplace
+from ..core.mesh import Edge, TriangleMesh, canonical_edge
+
+
+GEOMETRY_SCHEMA_VERSION = "trimesh2quad.geometry_structural_graph.v1"
+
+
+@dataclass(frozen=True)
+class GeometryConfig:
+    name: str
+    seed_dihedral_deg: float
+    rms_bbox: float
+    normal_p95_deg: float
+
+
+PRESET_CONFIGS: tuple[GeometryConfig, ...] = (
+    GeometryConfig("strict", 8.0, 5.0e-4, 8.0),
+    GeometryConfig("balanced", 15.0, 1.0e-3, 12.0),
+    GeometryConfig("permissive", 25.0, 2.0e-3, 20.0),
+)
+PRESETS = {config.name: config for config in PRESET_CONFIGS}
+
+# Effective model dimensions, not the number of unconstrained optimization
+# variables. A cylinder has two axis-direction, two transverse-axis-position,
+# and one radius degree of freedom; a cone has two axis-direction, three apex,
+# and one opening-angle degree of freedom.
+PRIMITIVE_EFFECTIVE_DOF = {"plane": 3, "cylinder": 5, "cone": 6}
+
+
+@dataclass(frozen=True)
+class PrimitiveFit:
+    surface_type: str
+    parameters: dict[str, Any]
+    rms: float
+    rms_normalized: float
+    normal_mean_deg: float
+    normal_p95_deg: float
+    bic: float
+    sample_count: int
+
+    def is_valid(self, config: GeometryConfig) -> bool:
+        return bool(
+            np.isfinite(self.rms_normalized)
+            and np.isfinite(self.normal_p95_deg)
+            and self.rms_normalized <= config.rms_bbox
+            and self.normal_p95_deg <= config.normal_p95_deg
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "surface_type": self.surface_type,
+            "parameters": self.parameters,
+            "rms": self.rms,
+            "rms_normalized": self.rms_normalized,
+            "normal_mean_deg": self.normal_mean_deg,
+            "normal_p95_deg": self.normal_p95_deg,
+            "bic": self.bic,
+            "sample_count": self.sample_count,
+        }
+
+
+def _canonical_direction(value: np.ndarray) -> np.ndarray:
+    value = np.asarray(value, dtype=np.float64)
+    norm = float(np.linalg.norm(value))
+    if norm <= 1.0e-15:
+        raise ValueError("cannot canonicalize a zero direction")
+    result = value / norm
+    pivot = int(np.argmax(np.abs(result)))
+    if result[pivot] < 0.0:
+        result = -result
+    return result
+
+
+def _weighted_quantile(
+    values: np.ndarray, weights: np.ndarray, quantile: float
+) -> float:
+    order = np.argsort(values, kind="stable")
+    sorted_values = values[order]
+    sorted_weights = weights[order]
+    cumulative = np.cumsum(sorted_weights)
+    threshold = quantile * float(cumulative[-1])
+    index = min(
+        int(np.searchsorted(cumulative, threshold, side="left")),
+        len(sorted_values) - 1,
+    )
+    return float(sorted_values[index])
+
+
+def _normal_errors(normals: np.ndarray, predicted: np.ndarray) -> np.ndarray:
+    predicted = np.asarray(predicted, dtype=np.float64)
+    if predicted.ndim == 1:
+        predicted = np.broadcast_to(predicted, normals.shape)
+    denom = np.linalg.norm(predicted, axis=1)
+    safe = predicted / np.maximum(denom[:, None], 1.0e-15)
+    cosine = np.abs(np.einsum("ij,ij->i", normals, safe))
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def _fit_metrics(
+    *,
+    surface_type: str,
+    parameters: dict[str, Any],
+    residuals: np.ndarray,
+    residual_weights: np.ndarray,
+    normal_errors: np.ndarray,
+    face_weights: np.ndarray,
+    bbox_diagonal: float,
+    parameter_count: int,
+) -> PrimitiveFit:
+    residual_weights = residual_weights / np.sum(residual_weights)
+    face_weights = face_weights / np.sum(face_weights)
+    rms = float(np.sqrt(np.sum(residual_weights * residuals**2)))
+    scale = max(float(bbox_diagonal), 1.0e-15)
+    rms_normalized = rms / scale
+    normal_mean = float(np.sum(face_weights * normal_errors))
+    normal_p95 = _weighted_quantile(normal_errors, face_weights, 0.95)
+    # Both terms are dimensionless.  Normal errors prevent an excellent local
+    # positional approximation from incorrectly turning a curved patch planar.
+    point_score = (residuals / scale) ** 2
+    normal_score = (np.radians(normal_errors) / math.pi) ** 2
+    rss = float(
+        np.sum(residual_weights * point_score)
+        + np.sum(face_weights * normal_score)
+    )
+    count = int(len(residuals) + len(normal_errors))
+    bic = float(count * math.log(max(rss, 1.0e-30)) + parameter_count * math.log(max(count, 2)))
+    return PrimitiveFit(
+        surface_type=surface_type,
+        parameters=parameters,
+        rms=rms,
+        rms_normalized=rms_normalized,
+        normal_mean_deg=normal_mean,
+        normal_p95_deg=normal_p95,
+        bic=bic,
+        sample_count=count,
+    )
+
+
+def _patch_samples(
+    mesh: TriangleMesh, face_ids: Iterable[int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ids = np.asarray(sorted({int(face) for face in face_ids}), dtype=np.int64)
+    if len(ids) == 0:
+        raise ValueError("a primitive fit needs at least one face")
+    mesh.assert_face_array(mesh.face_normals, name="face normals")
+    points = mesh.vertices[mesh.faces[ids]].reshape(-1, 3)
+    point_weights = np.repeat(mesh.face_areas[ids] / 3.0, 3)
+    normals = mesh.face_normals[ids]
+    centers = mesh.face_centers[ids]
+    face_weights = mesh.face_areas[ids]
+    return points, point_weights, centers, normals, face_weights
+
+
+def _area_stratified_sample(
+    weights: np.ndarray, limit: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return deterministic sample indices and area-preserving fit weights.
+
+    Below the cap every observation is retained with its exact relative area
+    weight. Above the cap, equally weighted area quantiles are drawn and
+    duplicate draws are aggregated as multiplicities. Returned weights sum to
+    the conceptual sample count, preserving point/normal residual-block scale.
+    """
+
+    weights = np.asarray(weights, dtype=np.float64)
+    if weights.ndim != 1 or len(weights) == 0:
+        raise ValueError("fit weights must be a nonempty vector")
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("fit sample limit must be a positive integer")
+    if not np.all(np.isfinite(weights)) or np.any(weights <= 0.0):
+        raise ValueError("fit weights must be finite and positive")
+    if len(weights) <= limit:
+        indices = np.arange(len(weights), dtype=np.int64)
+        sampled_weights = weights.copy()
+        conceptual_count = len(weights)
+    else:
+        cumulative = np.cumsum(weights)
+        positions = (
+            (np.arange(limit, dtype=np.float64) + 0.5)
+            * cumulative[-1]
+            / limit
+        )
+        draws = np.searchsorted(cumulative, positions, side="left")
+        draws = np.clip(draws, 0, len(weights) - 1).astype(np.int64)
+        indices, counts = np.unique(draws, return_counts=True)
+        sampled_weights = counts.astype(np.float64)
+        conceptual_count = limit
+    sampled_weights *= conceptual_count / float(np.sum(sampled_weights))
+    return indices, sampled_weights
+
+
+def fit_plane(mesh: TriangleMesh, face_ids: Iterable[int]) -> PrimitiveFit:
+    points, weights, _, normals, face_weights = _patch_samples(mesh, face_ids)
+    robust = weights.copy()
+    center = np.average(points, axis=0, weights=robust)
+    normal = np.array([0.0, 0.0, 1.0])
+    for _ in range(3):
+        centered = points - center
+        covariance = (centered * robust[:, None]).T @ centered / np.sum(robust)
+        _, vectors = np.linalg.eigh(covariance)
+        normal = _canonical_direction(vectors[:, 0])
+        signed = centered @ normal
+        scale = 1.4826 * np.median(np.abs(signed - np.median(signed)))
+        if scale <= 1.0e-15:
+            break
+        robust = weights / np.sqrt(1.0 + (signed / (2.5 * scale)) ** 2)
+        center = np.average(points, axis=0, weights=robust)
+    residuals = np.abs((points - center) @ normal)
+    errors = _normal_errors(normals, normal)
+    return _fit_metrics(
+        surface_type="plane",
+        parameters={"point": center.tolist(), "normal": normal.tolist()},
+        residuals=residuals,
+        residual_weights=weights,
+        normal_errors=errors,
+        face_weights=face_weights,
+        bbox_diagonal=mesh.bbox_diagonal,
+        parameter_count=PRIMITIVE_EFFECTIVE_DOF["plane"],
+    )
+
+
+def _initial_axes(
+    points: np.ndarray,
+    normals: np.ndarray,
+    point_weights: np.ndarray,
+    normal_weights: np.ndarray,
+) -> list[np.ndarray]:
+    """Area-weighted deterministic axis hypotheses for curved primitives."""
+
+    point_center = np.average(points, axis=0, weights=point_weights)
+    point_delta = points - point_center
+    point_cov = (
+        (point_delta * point_weights[:, None]).T @ point_delta
+        / np.sum(point_weights)
+    )
+    normal_center = np.average(normals, axis=0, weights=normal_weights)
+    normal_delta = normals - normal_center
+    normal_cov = (
+        (normal_delta * normal_weights[:, None]).T @ normal_delta
+        / np.sum(normal_weights)
+    )
+    _, point_vectors = np.linalg.eigh(point_cov)
+    _, normal_vectors = np.linalg.eigh(normal_cov)
+    candidates = [
+        normal_vectors[:, 0],
+        point_vectors[:, 0],
+        point_vectors[:, 2],
+        normal_vectors[:, 1],
+    ]
+    unique: list[np.ndarray] = []
+    for candidate in candidates:
+        axis = _canonical_direction(candidate)
+        if all(abs(float(np.dot(axis, old))) < 1.0 - 1.0e-8 for old in unique):
+            unique.append(axis)
+    return unique
+
+
+def _circle_initial(
+    points: np.ndarray, weights: np.ndarray, axis: np.ndarray
+) -> tuple[np.ndarray, float]:
+    axis = _canonical_direction(axis)
+    helper = np.eye(3)[int(np.argmin(np.abs(axis)))]
+    basis_x = np.cross(axis, helper)
+    basis_x /= np.linalg.norm(basis_x)
+    basis_y = np.cross(axis, basis_x)
+    origin = np.average(points, axis=0, weights=weights)
+    centered = points - origin
+    x = centered @ basis_x
+    y = centered @ basis_y
+    design = np.column_stack((2.0 * x, 2.0 * y, np.ones(len(x))))
+    root_w = np.sqrt(weights / np.max(weights))
+    solution = np.linalg.lstsq(
+        design * root_w[:, None],
+        (x * x + y * y) * root_w,
+        rcond=None,
+    )[0]
+    radius_sq = max(float(solution[2] + solution[0] ** 2 + solution[1] ** 2), 1.0e-20)
+    axis_point = origin + solution[0] * basis_x + solution[1] * basis_y
+    return axis_point, math.sqrt(radius_sq)
+
+
+def fit_cylinder(mesh: TriangleMesh, face_ids: Iterable[int]) -> PrimitiveFit:
+    points, weights, centers, normals, face_weights = _patch_samples(mesh, face_ids)
+    scale = max(mesh.bbox_diagonal, 1.0e-15)
+    point_sample, opt_point_weights = _area_stratified_sample(weights, 768)
+    face_sample, opt_face_weights = _area_stratified_sample(face_weights, 512)
+    opt_points = points[point_sample]
+    opt_centers = centers[face_sample]
+    opt_normals = normals[face_sample]
+    root_pw = np.sqrt(opt_point_weights)
+    root_fw = np.sqrt(opt_face_weights)
+    best: PrimitiveFit | None = None
+    centroid = np.average(points, axis=0, weights=weights)
+
+    for initial_axis in _initial_axes(
+        opt_points,
+        opt_normals,
+        opt_point_weights,
+        opt_face_weights,
+    ):
+        initial_center, initial_radius = _circle_initial(opt_points, opt_point_weights, initial_axis)
+        x0 = np.r_[
+            initial_axis,
+            initial_center,
+            math.log(max(initial_radius, scale * 1.0e-8)),
+        ]
+
+        def objective(value: np.ndarray) -> np.ndarray:
+            raw_axis = value[:3]
+            axis = raw_axis / max(float(np.linalg.norm(raw_axis)), 1.0e-15)
+            axis_point = value[3:6]
+            radius = math.exp(float(np.clip(value[6], -40.0, 40.0)))
+            delta = opt_points - axis_point
+            radial = delta - (delta @ axis)[:, None] * axis
+            distance = np.linalg.norm(radial, axis=1)
+            center_delta = opt_centers - axis_point
+            center_radial = center_delta - (center_delta @ axis)[:, None] * axis
+            center_radial /= np.maximum(
+                np.linalg.norm(center_radial, axis=1)[:, None], 1.0e-15
+            )
+            perpendicular = opt_normals @ axis
+            alignment = 1.0 - np.abs(np.einsum("ij,ij->i", opt_normals, center_radial))
+            gauge = np.dot(axis_point - centroid, axis) / scale
+            return np.r_[
+                root_pw * (distance - radius) / scale,
+                0.25 * root_fw * perpendicular,
+                0.25 * root_fw * alignment,
+                gauge,
+            ]
+
+        result = least_squares(
+            objective,
+            x0,
+            loss="soft_l1",
+            f_scale=0.1,
+            max_nfev=100,
+        )
+        axis = _canonical_direction(result.x[:3])
+        axis_point = result.x[3:6]
+        axis_point += np.dot(centroid - axis_point, axis) * axis
+        radius = math.exp(float(np.clip(result.x[6], -40.0, 40.0)))
+        delta = points - axis_point
+        radial = delta - (delta @ axis)[:, None] * axis
+        residuals = np.abs(np.linalg.norm(radial, axis=1) - radius)
+        center_delta = centers - axis_point
+        predicted = center_delta - (center_delta @ axis)[:, None] * axis
+        errors = _normal_errors(normals, predicted)
+        fit = _fit_metrics(
+            surface_type="cylinder",
+            parameters={
+                "axis_point": axis_point.tolist(),
+                "axis": axis.tolist(),
+                "radius": radius,
+            },
+            residuals=residuals,
+            residual_weights=weights,
+            normal_errors=errors,
+            face_weights=face_weights,
+            bbox_diagonal=mesh.bbox_diagonal,
+            parameter_count=PRIMITIVE_EFFECTIVE_DOF["cylinder"],
+        )
+        if best is None or (fit.bic, fit.rms_normalized) < (
+            best.bic,
+            best.rms_normalized,
+        ):
+            best = fit
+    assert best is not None
+    return best
+
+
+def _cone_initial(
+    points: np.ndarray, weights: np.ndarray, axis: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    axis = _canonical_direction(axis)
+    helper = np.eye(3)[int(np.argmin(np.abs(axis)))]
+    basis_x = np.cross(axis, helper)
+    basis_x /= np.linalg.norm(basis_x)
+    basis_y = np.cross(axis, basis_x)
+    origin = np.average(points, axis=0, weights=weights)
+    centered = points - origin
+    x, y, axial = centered @ basis_x, centered @ basis_y, centered @ axis
+    root_w = np.sqrt(weights / np.max(weights))
+
+    def objective(value: np.ndarray) -> np.ndarray:
+        cx, cy, slope, intercept = value
+        radius = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
+        return root_w * (radius - (slope * axial + intercept))
+
+    radial0 = np.sqrt(x * x + y * y)
+    linear = np.linalg.lstsq(
+        np.column_stack((axial, np.ones(len(axial)))) * root_w[:, None],
+        radial0 * root_w,
+        rcond=None,
+    )[0]
+    result = least_squares(
+        objective,
+        np.r_[0.0, 0.0, linear],
+        loss="soft_l1",
+        max_nfev=150,
+    )
+    cx, cy, slope, intercept = result.x
+    if abs(slope) < math.tan(math.radians(1.0)):
+        return None
+    if slope < 0.0:
+        axis = -axis
+        slope = -slope
+    slope = float(np.clip(slope, math.tan(math.radians(1.0)), math.tan(math.radians(89.0))))
+    apex = origin + cx * basis_x + cy * basis_y - (intercept / slope) * axis
+    return axis, apex, slope
+
+
+def fit_cone(mesh: TriangleMesh, face_ids: Iterable[int]) -> PrimitiveFit:
+    points, weights, centers, normals, face_weights = _patch_samples(mesh, face_ids)
+    scale = max(mesh.bbox_diagonal, 1.0e-15)
+    point_sample, opt_point_weights = _area_stratified_sample(weights, 768)
+    face_sample, opt_face_weights = _area_stratified_sample(face_weights, 512)
+    opt_points = points[point_sample]
+    opt_centers = centers[face_sample]
+    opt_normals = normals[face_sample]
+    root_pw = np.sqrt(opt_point_weights)
+    root_fw = np.sqrt(opt_face_weights)
+    best: PrimitiveFit | None = None
+
+    for initial_axis in _initial_axes(
+        opt_points,
+        opt_normals,
+        opt_point_weights,
+        opt_face_weights,
+    ):
+        initial = _cone_initial(opt_points, opt_point_weights, initial_axis)
+        if initial is None:
+            continue
+        initial_axis, initial_apex, initial_slope = initial
+        x0 = np.r_[initial_axis, initial_apex, math.log(initial_slope)]
+
+        def objective(value: np.ndarray) -> np.ndarray:
+            raw_axis = value[:3]
+            axis = raw_axis / max(float(np.linalg.norm(raw_axis)), 1.0e-15)
+            apex = value[3:6]
+            slope = math.exp(float(np.clip(value[6], -4.05, 4.05)))
+            delta = opt_points - apex
+            axial = delta @ axis
+            radial_vec = delta - axial[:, None] * axis
+            radial = np.linalg.norm(radial_vec, axis=1)
+            center_delta = opt_centers - apex
+            center_axial = center_delta @ axis
+            center_radial = center_delta - center_axial[:, None] * axis
+            center_radial /= np.maximum(
+                np.linalg.norm(center_radial, axis=1)[:, None], 1.0e-15
+            )
+            predicted = center_radial - slope * axis
+            predicted /= np.linalg.norm(predicted, axis=1)[:, None]
+            alignment = 1.0 - np.abs(np.einsum("ij,ij->i", opt_normals, predicted))
+            behind = np.minimum(axial, 0.0)
+            return np.r_[
+                root_pw * (radial - slope * axial) / scale,
+                root_pw * behind / scale,
+                0.25 * root_fw * alignment,
+            ]
+
+        result = least_squares(
+            objective,
+            x0,
+            loss="soft_l1",
+            f_scale=0.1,
+            max_nfev=140,
+        )
+        axis = result.x[:3]
+        axis /= max(float(np.linalg.norm(axis)), 1.0e-15)
+        apex = result.x[3:6]
+        slope = math.exp(float(np.clip(result.x[6], -4.05, 4.05)))
+        delta = points - apex
+        axial = delta @ axis
+        radial_vec = delta - axial[:, None] * axis
+        residuals = np.abs(np.linalg.norm(radial_vec, axis=1) - slope * axial)
+        center_delta = centers - apex
+        center_axial = center_delta @ axis
+        center_radial = center_delta - center_axial[:, None] * axis
+        center_radial /= np.maximum(
+            np.linalg.norm(center_radial, axis=1)[:, None], 1.0e-15
+        )
+        predicted = center_radial - slope * axis
+        errors = _normal_errors(normals, predicted)
+        fit = _fit_metrics(
+            surface_type="cone",
+            parameters={
+                "apex": apex.tolist(),
+                "axis": axis.tolist(),
+                "slope": slope,
+                "half_angle_deg": math.degrees(math.atan(slope)),
+            },
+            residuals=residuals,
+            residual_weights=weights,
+            normal_errors=errors,
+            face_weights=face_weights,
+            bbox_diagonal=mesh.bbox_diagonal,
+            parameter_count=PRIMITIVE_EFFECTIVE_DOF["cone"],
+        )
+        if best is None or (fit.bic, fit.rms_normalized) < (
+            best.bic,
+            best.rms_normalized,
+        ):
+            best = fit
+    if best is None:
+        # An almost cylindrical sample has no stable finite cone apex.
+        cylinder = fit_cylinder(mesh, face_ids)
+        return PrimitiveFit(
+            "cone",
+            {"fit_status": "unstable_apex"},
+            float("inf"),
+            float("inf"),
+            180.0,
+            180.0,
+            float("inf"),
+            cylinder.sample_count,
+        )
+    return best
+
+
+def fit_best_primitive(mesh: TriangleMesh, face_ids: Iterable[int]) -> PrimitiveFit:
+    """Return the minimum-BIC area-weighted plane/cylinder/cone fit."""
+
+    ids = tuple(sorted({int(face) for face in face_ids}))
+    candidates = (fit_plane(mesh, ids), fit_cylinder(mesh, ids), fit_cone(mesh, ids))
+    return min(
+        candidates,
+        key=lambda fit: (
+            fit.bic,
+            {"plane": 0, "cylinder": 1, "cone": 2}[fit.surface_type],
+        ),
+    )
+
+
+
+@dataclass(frozen=True)
+class Segmentation:
+    face_patch_ids: np.ndarray
+    patch_faces: tuple[tuple[int, ...], ...]
+    fits: tuple[PrimitiveFit, ...]
+    initial_patch_count: int
+    invalid_initial_patch_count: int
+    post_split_patch_count: int
+
+
+class _DisjointSet:
+    def __init__(self, size: int) -> None:
+        self.parent = list(range(size))
+
+    def find(self, value: int) -> int:
+        while self.parent[value] != value:
+            self.parent[value] = self.parent[self.parent[value]]
+            value = self.parent[value]
+        return value
+
+    def union(self, left: int, right: int) -> None:
+        left_root, right_root = self.find(left), self.find(right)
+        if left_root == right_root:
+            return
+        keep, remove = sorted((left_root, right_root))
+        self.parent[remove] = keep
+
+
+def _initial_regions(
+    mesh: TriangleMesh, config: GeometryConfig
+) -> dict[int, set[int]]:
+    disjoint = _DisjointSet(mesh.n_faces)
+    for _, incidences in mesh.edge_faces.items():
+        if len(incidences) != 2:
+            continue
+        face_a, local_a = incidences[0][0], incidences[0][1]
+        face_b = incidences[1][0]
+        angle = float(mesh.face_dihedral_deg[face_a, local_a])
+        if angle <= config.seed_dihedral_deg:
+            disjoint.union(face_a, face_b)
+    regions: dict[int, set[int]] = {}
+    for face in range(mesh.n_faces):
+        regions.setdefault(disjoint.find(face), set()).add(face)
+    return {
+        index: set(faces)
+        for index, (_, faces) in enumerate(
+            sorted(regions.items(), key=lambda item: min(item[1]))
+        )
+    }
+
+
+def _fit_for_segmentation(
+    mesh: TriangleMesh,
+    faces: tuple[int, ...],
+    cache: dict[tuple[str, tuple[int, ...]], PrimitiveFit],
+) -> PrimitiveFit:
+    key = (mesh.sha256, faces)
+    if key not in cache:
+        # Curved primitives are underdetermined on one or two triangles.  Plane
+        # fitting is the conservative choice until a region has enough normals.
+        cache[key] = (
+            fit_plane(mesh, faces)
+            if len(faces) < 6
+            else fit_best_primitive(mesh, faces)
+        )
+    return cache[key]
+
+
+def _validity_controlled_merge(
+    mesh: TriangleMesh,
+    initial_regions: Iterable[Iterable[int]],
+    config: GeometryConfig,
+    fit_cache: dict[tuple[str, tuple[int, ...]], PrimitiveFit],
+) -> dict[int, set[int]]:
+    """Merge adjacent regions only when their combined primitive remains valid.
+
+    The disjoint best pairs in each round make the result independent of hash
+    iteration order. This helper also operates on a strict subset of faces, so
+    an invalid coarse dihedral component can be rebuilt from valid single-face
+    seeds instead of being carried forward as an unsplittable patch.
+    """
+
+    ordered = sorted(
+        (set(int(face) for face in faces) for faces in initial_regions),
+        key=lambda faces: min(faces),
+    )
+    if not ordered or any(not faces for faces in ordered):
+        raise ValueError("validity-controlled merge requires nonempty regions")
+    flattened = [face for faces in ordered for face in faces]
+    if len(flattened) != len(set(flattened)):
+        raise ValueError("validity-controlled merge regions overlap")
+    regions = {index: faces for index, faces in enumerate(ordered)}
+
+    while True:
+        face_to_region = np.full(mesh.n_faces, -1, dtype=np.int64)
+        for region, faces in regions.items():
+            face_to_region[list(faces)] = region
+        interface_angles: dict[tuple[int, int], list[float]] = {}
+        for incidences in mesh.edge_faces.values():
+            if len(incidences) != 2:
+                continue
+            face_a, local_a = incidences[0][0], incidences[0][1]
+            face_b = incidences[1][0]
+            left, right = int(face_to_region[face_a]), int(face_to_region[face_b])
+            if left < 0 or right < 0 or left == right:
+                continue
+            pair = (left, right) if left < right else (right, left)
+            interface_angles.setdefault(pair, []).append(
+                float(mesh.face_dihedral_deg[face_a, local_a])
+            )
+
+        candidates: list[tuple[float, float, float, int, int, int, int]] = []
+        for left, right in sorted(interface_angles):
+            # A uniformly sharp interface is conservative negative evidence.
+            if min(interface_angles[(left, right)]) > max(
+                config.seed_dihedral_deg, 2.0 * config.normal_p95_deg
+            ):
+                continue
+            combined = tuple(sorted(regions[left] | regions[right]))
+            fit = _fit_for_segmentation(mesh, combined, fit_cache)
+            if not fit.is_valid(config):
+                continue
+            positional_ratio = fit.rms_normalized / max(config.rms_bbox, 1.0e-30)
+            normal_ratio = fit.normal_p95_deg / max(config.normal_p95_deg, 1.0e-30)
+            candidates.append(
+                (
+                    max(positional_ratio, normal_ratio),
+                    positional_ratio,
+                    fit.bic / max(fit.sample_count, 1),
+                    min(regions[left]),
+                    min(regions[right]),
+                    left,
+                    right,
+                )
+            )
+        if not candidates:
+            break
+        candidates.sort(key=lambda item: item[:5])
+        selected_pairs: list[tuple[int, int]] = []
+        used: set[int] = set()
+        for candidate in candidates:
+            left, right = candidate[5], candidate[6]
+            if left in used or right in used:
+                continue
+            used.update((left, right))
+            selected_pairs.append((left, right))
+        for left, right in selected_pairs:
+            keep, remove = sorted((left, right))
+            regions[keep] |= regions.pop(remove)
+    return regions
+
+
+def _split_invalid_region(
+    mesh: TriangleMesh,
+    faces: Iterable[int],
+    config: GeometryConfig,
+    fit_cache: dict[tuple[str, tuple[int, ...]], PrimitiveFit],
+) -> list[set[int]]:
+    """Deterministically rebuild one invalid coarse region from valid seeds."""
+
+    face_ids = sorted({int(face) for face in faces})
+    rebuilt = _validity_controlled_merge(
+        mesh,
+        ({face} for face in face_ids),
+        config,
+        fit_cache,
+    )
+    result = sorted(rebuilt.values(), key=lambda region: min(region))
+    for region in result:
+        fit = _fit_for_segmentation(mesh, tuple(sorted(region)), fit_cache)
+        if not fit.is_valid(config):
+            raise RuntimeError("fit-controlled split produced an invalid region")
+    return result
+
+
+def segment_geometry(
+    mesh: TriangleMesh,
+    config: GeometryConfig | str = "balanced",
+    *,
+    fit_cache: dict[tuple[str, tuple[int, ...]], PrimitiveFit] | None = None,
+) -> Segmentation:
+    """Over-segment and deterministically merge primitive-compatible regions."""
+
+    config = resolve_config(config)
+    if fit_cache is None:
+        fit_cache = {}
+    coarse_regions = _initial_regions(mesh, config)
+    initial_count = len(coarse_regions)
+    invalid_initial_count = 0
+    valid_seeds: list[set[int]] = []
+    for faces in sorted(coarse_regions.values(), key=lambda region: min(region)):
+        ordered_faces = tuple(sorted(faces))
+        fit = _fit_for_segmentation(mesh, ordered_faces, fit_cache)
+        if fit.is_valid(config):
+            valid_seeds.append(set(faces))
+        else:
+            invalid_initial_count += 1
+            valid_seeds.extend(
+                _split_invalid_region(mesh, faces, config, fit_cache)
+            )
+    post_split_count = len(valid_seeds)
+    regions = _validity_controlled_merge(
+        mesh,
+        valid_seeds,
+        config,
+        fit_cache,
+    )
+
+    ordered_regions = sorted(regions.values(), key=lambda faces: min(faces))
+    labels = np.empty(mesh.n_faces, dtype=np.int64)
+    patch_faces: list[tuple[int, ...]] = []
+    fits: list[PrimitiveFit] = []
+    for patch_id, region in enumerate(ordered_regions):
+        ordered_faces = tuple(sorted(region))
+        labels[list(ordered_faces)] = patch_id
+        patch_faces.append(ordered_faces)
+        fits.append(_fit_for_segmentation(mesh, ordered_faces, fit_cache))
+    return Segmentation(
+        face_patch_ids=labels,
+        patch_faces=tuple(patch_faces),
+        fits=tuple(fits),
+        initial_patch_count=initial_count,
+        invalid_initial_patch_count=invalid_initial_count,
+        post_split_patch_count=post_split_count,
+    )
+
+
+def resolve_config(config: GeometryConfig | str | dict[str, Any]) -> GeometryConfig:
+    if isinstance(config, GeometryConfig):
+        return config
+    if isinstance(config, str):
+        try:
+            return PRESETS[config]
+        except KeyError as exc:
+            raise ValueError(
+                f"unknown geometry preset {config!r}; choose {sorted(PRESETS)}"
+            ) from exc
+    required = {"name", "seed_dihedral_deg", "rms_bbox", "normal_p95_deg"}
+    missing = required - set(config)
+    if missing:
+        raise ValueError(f"geometry config missing {sorted(missing)}")
+    return GeometryConfig(
+        str(config["name"]),
+        float(config["seed_dihedral_deg"]),
+        float(config["rms_bbox"]),
+        float(config["normal_p95_deg"]),
+    )
+
+
+def boundary_edges(
+    mesh: TriangleMesh, face_patch_ids: np.ndarray
+) -> dict[tuple[int, int], list[Edge]]:
+    mesh.assert_face_array(face_patch_ids, name="face_patch_ids")
+    grouped: dict[tuple[int, int], list[Edge]] = {}
+    for edge, incidences in mesh.edge_faces.items():
+        if len(incidences) != 2:
+            continue
+        patch_a = int(face_patch_ids[incidences[0][0]])
+        patch_b = int(face_patch_ids[incidences[1][0]])
+        if patch_a == patch_b:
+            continue
+        pair = (patch_a, patch_b) if patch_a < patch_b else (patch_b, patch_a)
+        grouped.setdefault(pair, []).append(edge)
+    return {pair: sorted(edges) for pair, edges in sorted(grouped.items())}
+
+
+def _trace_edge_group(edges: Iterable[Edge]) -> list[tuple[list[int], list[Edge], bool]]:
+    remaining = {canonical_edge(*edge) for edge in edges}
+    adjacency: dict[int, set[int]] = {}
+    for u, v in remaining:
+        adjacency.setdefault(u, set()).add(v)
+        adjacency.setdefault(v, set()).add(u)
+    paths: list[tuple[list[int], list[Edge], bool]] = []
+
+    def walk(start: int, neighbor: int) -> tuple[list[int], list[Edge], bool]:
+        vertices = [start, neighbor]
+        edge_path = [canonical_edge(start, neighbor)]
+        remaining.remove(edge_path[-1])
+        previous, current = start, neighbor
+        while len(adjacency[current]) == 2:
+            choices = [
+                candidate
+                for candidate in sorted(adjacency[current])
+                if canonical_edge(current, candidate) in remaining
+            ]
+            if not choices:
+                break
+            following = choices[0]
+            next_edge = canonical_edge(current, following)
+            remaining.remove(next_edge)
+            edge_path.append(next_edge)
+            vertices.append(following)
+            previous, current = current, following
+            if current == start:
+                break
+        return vertices, edge_path, vertices[-1] == vertices[0]
+
+    for start in sorted(vertex for vertex in adjacency if len(adjacency[vertex]) != 2):
+        for neighbor in sorted(adjacency[start]):
+            if canonical_edge(start, neighbor) in remaining:
+                paths.append(walk(start, neighbor))
+    while remaining:
+        first = min(remaining)
+        start = min(first)
+        neighbor = first[1] if first[0] == start else first[0]
+        path = walk(start, neighbor)
+        if not path[2]:
+            raise RuntimeError("degree-two boundary component did not close")
+        paths.append(path)
+    return paths
+
+
+def _fit_margin(fit: PrimitiveFit, config: GeometryConfig) -> float:
+    return float(
+        np.clip(
+            min(
+                1.0 - fit.rms_normalized / max(config.rms_bbox, 1.0e-30),
+                1.0 - fit.normal_p95_deg / max(config.normal_p95_deg, 1.0e-30),
+            ),
+            0.0,
+            1.0,
+        )
+    )
+
+
+def extract_geometry_graph(
+    mesh: TriangleMesh,
+    config: GeometryConfig | str | dict[str, Any] = "balanced",
+    *,
+    compute_stability: bool = True,
+    fit_cache: dict[tuple[str, tuple[int, ...]], PrimitiveFit] | None = None,
+    segmentation_cache: dict[tuple[str, str, float, float, float], Segmentation] | None = None,
+) -> dict[str, Any]:
+    """Extract a versioned geometry Structural Graph from a validated mesh."""
+
+    chosen = resolve_config(config)
+    if fit_cache is None:
+        fit_cache = {}
+    if segmentation_cache is None:
+        segmentation_cache = {}
+
+    def cached_segmentation(item: GeometryConfig) -> Segmentation:
+        key = (
+            mesh.sha256,
+            item.name,
+            item.seed_dihedral_deg,
+            item.rms_bbox,
+            item.normal_p95_deg,
+        )
+        if key not in segmentation_cache:
+            segmentation_cache[key] = segment_geometry(
+                mesh,
+                item,
+                fit_cache=fit_cache,
+            )
+        return segmentation_cache[key]
+
+    segmentations: dict[str, Segmentation] = {}
+    if compute_stability:
+        for preset in PRESET_CONFIGS:
+            segmentations[preset.name] = cached_segmentation(preset)
+    if chosen.name not in segmentations:
+        segmentations[chosen.name] = cached_segmentation(chosen)
+    selected = segmentations[chosen.name]
+
+    boundary_sets: dict[str, set[Edge]] = {}
+    for name, segmentation in segmentations.items():
+        grouped = boundary_edges(mesh, segmentation.face_patch_ids)
+        boundary_sets[name] = {edge for edges in grouped.values() for edge in edges}
+    all_boundary_edges = set().union(*boundary_sets.values()) if boundary_sets else set()
+    stability = {
+        edge: sum(edge in edges for edges in boundary_sets.values()) / len(boundary_sets)
+        for edge in all_boundary_edges
+    }
+
+    patches: list[dict[str, Any]] = []
+    for patch_id, (faces, fit) in enumerate(
+        zip(selected.patch_faces, selected.fits, strict=True)
+    ):
+        patches.append(
+            {
+                "patch_id": patch_id,
+                "face_ids": list(faces),
+                "area": float(np.sum(mesh.face_areas[list(faces)])),
+                "surface_type": fit.surface_type,
+                "fit": fit.to_json(),
+                "valid": fit.is_valid(chosen),
+            }
+        )
+
+    arcs: list[dict[str, Any]] = []
+    grouped_edges = boundary_edges(mesh, selected.face_patch_ids)
+    for patch_pair, edges in grouped_edges.items():
+        for vertices, arc_edges, closed in _trace_edge_group(edges):
+            fits = [selected.fits[patch_pair[0]], selected.fits[patch_pair[1]]]
+            edge_stability = [float(stability.get(edge, 0.0)) for edge in arc_edges]
+            fitting_margin = min(_fit_margin(fit, chosen) for fit in fits)
+            boundary_stability = min(edge_stability) if edge_stability else 0.0
+            confidence = min(fitting_margin, boundary_stability)
+            incident_by_edge = [
+                sorted(int(item[0]) for item in mesh.edge_faces[edge])
+                for edge in arc_edges
+            ]
+            incident_faces = sorted({face for pair in incident_by_edge for face in pair})
+            length = float(
+                sum(
+                    np.linalg.norm(mesh.vertices[edge[1]] - mesh.vertices[edge[0]])
+                    for edge in arc_edges
+                )
+            )
+            arc_id = f"geo-{len(arcs):06d}"
+            edge_lists = [[int(u), int(v)] for u, v in arc_edges]
+            vertex_list = [int(vertex) for vertex in vertices]
+            arcs.append(
+                {
+                    "arc_id": arc_id,
+                    "id": arc_id,
+                    "source": "geometry",
+                    "constraint": "candidate",
+                    "vertices": vertex_list,
+                    "mesh_vertices": vertex_list,
+                    "edges": edge_lists,
+                    "mesh_edges": edge_lists,
+                    "closed": bool(closed),
+                    "length": length,
+                    "adjacent_patches": list(patch_pair),
+                    "patches": list(patch_pair),
+                    "patch_surface_types": [fit.surface_type for fit in fits],
+                    "incident_faces": incident_faces,
+                    "edge_incident_faces": incident_by_edge,
+                    "fit_error": {
+                        "rms_normalized": max(fit.rms_normalized for fit in fits),
+                        "normal_p95_deg": max(fit.normal_p95_deg for fit in fits),
+                        "bic": sum(fit.bic for fit in fits),
+                    },
+                    "confidence": float(np.clip(confidence, 0.0, 1.0)),
+                    "evidence": {
+                        "fitting_margin": fitting_margin,
+                        "boundary_stability": boundary_stability,
+                        "edge_stability": edge_stability,
+                        "preset_support": {
+                            name: all(edge in edge_set for edge in arc_edges)
+                            for name, edge_set in sorted(boundary_sets.items())
+                        },
+                    },
+                }
+            )
+
+    candidates = sorted({edge for arc in arcs for edge in map(tuple, arc["edges"])})
+    graph: dict[str, Any] = {
+        "schema_version": GEOMETRY_SCHEMA_VERSION,
+        "index_base": 0,
+        "mesh": {
+            "path": str(mesh.path),
+            "sha256": mesh.sha256,
+            "vertex_count": mesh.n_vertices,
+            "face_count": mesh.n_faces,
+            "edge_count": len(mesh.edge_faces),
+            "face_order": "obj",
+        },
+        "config": asdict(chosen),
+        "face_patch_ids": selected.face_patch_ids.astype(int).tolist(),
+        "patches": patches,
+        "arcs": arcs,
+        "candidate_edges": [[int(u), int(v)] for u, v in candidates],
+        "diagnostics": {
+            "initial_patch_count": selected.initial_patch_count,
+            "invalid_initial_patch_count": selected.invalid_initial_patch_count,
+            "post_split_patch_count": selected.post_split_patch_count,
+            "final_patch_count": len(selected.patch_faces),
+            "arc_count": len(arcs),
+            "candidate_edge_count": len(candidates),
+            "preset_boundary_edge_counts": {
+                name: len(edges) for name, edges in sorted(boundary_sets.items())
+            },
+        },
+    }
+    validate_geometry_graph(mesh, graph)
+    return graph
+
+
+def validate_geometry_graph(mesh: TriangleMesh, graph: dict[str, Any]) -> None:
+    if graph.get("schema_version") != GEOMETRY_SCHEMA_VERSION:
+        raise ValueError("unsupported geometry graph schema")
+    if type(graph.get("index_base")) is not int or graph["index_base"] != 0:
+        raise ValueError("geometry graph index_base must be integer zero")
+    metadata = graph.get("mesh", {})
+    if metadata.get("sha256") != mesh.sha256:
+        raise ValueError("geometry graph mesh SHA256 mismatch")
+    if metadata.get("face_count") != mesh.n_faces:
+        raise ValueError("geometry graph face count mismatch")
+    labels = np.asarray(graph.get("face_patch_ids"), dtype=np.int64)
+    mesh.assert_face_array(labels, name="face_patch_ids")
+    real_edges = set(mesh.edge_faces)
+    seen_edges: set[Edge] = set()
+    seen_ids: set[str] = set()
+    for arc in graph.get("arcs", []):
+        arc_id = str(arc["arc_id"])
+        if arc_id in seen_ids:
+            raise ValueError(f"duplicate geometry arc id {arc_id}")
+        seen_ids.add(arc_id)
+        vertices = [int(v) for v in arc["mesh_vertices"]]
+        edges = [canonical_edge(int(e[0]), int(e[1])) for e in arc["mesh_edges"]]
+        if len(edges) != len(vertices) - 1:
+            raise ValueError(f"arc {arc_id} chain length mismatch")
+        if bool(arc["closed"]) != (vertices[0] == vertices[-1]):
+            raise ValueError(f"arc {arc_id} closed flag mismatch")
+        if len(vertices) < 2 or any(v < 0 or v >= mesh.n_vertices for v in vertices):
+            raise ValueError(f"arc {arc_id} has an invalid vertex")
+        for index, edge in enumerate(edges):
+            if vertices[index] == vertices[index + 1]:
+                raise ValueError(f"arc {arc_id} has a self-loop")
+            if edge != canonical_edge(vertices[index], vertices[index + 1]):
+                raise ValueError(f"arc {arc_id} edge order mismatch")
+            if edge not in real_edges:
+                raise ValueError(f"arc {arc_id} contains non-mesh edge {edge}")
+            if edge in seen_edges:
+                raise ValueError(f"geometry edge {edge} appears in multiple arcs")
+            seen_edges.add(edge)
+        confidence = float(arc["confidence"])
+        if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+            raise ValueError(f"arc {arc_id} confidence is outside [0,1]")
+    candidates = {
+        canonical_edge(int(edge[0]), int(edge[1]))
+        for edge in graph.get("candidate_edges", [])
+    }
+    if candidates != seen_edges:
+        raise ValueError("candidate_edges do not equal the union of geometry arcs")
+
+
+def write_geometry_outputs(
+    mesh: TriangleMesh,
+    graph: dict[str, Any],
+    output_dir: str | Path,
+) -> Path:
+    """Atomically publish the four required geometry products, without replace."""
+
+    validate_geometry_graph(mesh, graph)
+    target = ensure_new_output(output_dir)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
+    try:
+        (temporary / "geometry_structural_graph.json").write_text(
+            json.dumps(graph, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        candidates = graph["candidate_edges"]
+        (temporary / "geometry_candidate_edges.txt").write_text(
+            "".join(f"{int(edge[0])} {int(edge[1])}\n" for edge in candidates),
+            encoding="utf-8",
+        )
+        (temporary / "face_patch_ids.txt").write_text(
+            "".join(f"{int(patch)}\n" for patch in graph["face_patch_ids"]),
+            encoding="utf-8",
+        )
+        obj_lines = [
+            "# geometry structural arcs; vertex ids preserve the source OBJ\n"
+        ]
+        obj_lines.extend(
+            f"v {point[0]:.17g} {point[1]:.17g} {point[2]:.17g}\n"
+            for point in mesh.vertices
+        )
+        for arc in graph["arcs"]:
+            obj_lines.append(f"o {arc['arc_id']}\n")
+            obj_lines.append(
+                "l " + " ".join(str(int(v) + 1) for v in arc["mesh_vertices"]) + "\n"
+            )
+        (temporary / "geometry_arcs.obj").write_text(
+            "".join(obj_lines), encoding="utf-8"
+        )
+        if target.exists():
+            raise FileExistsError(f"output directory appeared during write: {target}")
+        rename_directory_noreplace(temporary, target)
+    except BaseException:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+        raise
+    return target

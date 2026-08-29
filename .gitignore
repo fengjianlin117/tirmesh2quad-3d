@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Native builds
+build/
+cmake-build-*/
+*.o
+*.so
+*.a
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Inputs, training outputs and experiment artifacts are intentionally external.
+neurcross/data/
+neurcross/quad_mesh/*/
+research_runs/
+outputs/
+checkpoints/
+*.log
+

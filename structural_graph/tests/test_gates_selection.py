@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import structural_pipeline.evaluation.gates as gates_module
+
+from structural_pipeline.cli import main as cli_main
+from structural_pipeline.evaluation.gates import (
+    gate1,
+    gate2,
+    gate3,
+    load_polygon_obj,
+    quality_metrics,
+    surface_distance_diagnostics,
+)
+from structural_pipeline.core.io import (
+    ContractError,
+    load_structural_graph,
+    load_triangle_obj,
+    validate_structural_graph,
+    write_pd_files,
+)
+from structural_pipeline.workflows.selection import (
+    MIQConfig,
+    MIQEvaluation,
+    run_selection,
+    select_compatible_arcs,
+)
+from structural_pipeline.evaluation.uv import compatibility_key
+
+from conftest import write_obj
+
+
+CUBE_VERTICES = [
+    (-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+    (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1),
+]
+CUBE_QUADS = [
+    (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+    (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+]
+
+
+def test_topology_surface_and_quality_gates(tmp_path):
+    triangles = []
+    for a, b, c, d in CUBE_QUADS:
+        triangles.extend([(a, b, c), (a, c, d)])
+    tri = load_triangle_obj(write_obj(tmp_path / "cube_tri.obj", CUBE_VERTICES, triangles))
+    quad_path = write_obj(tmp_path / "cube_quad.obj", CUBE_VERTICES, CUBE_QUADS)
+    second = gate2(tri, quad_path)
+    assert second["passed"], second
+    third = gate3(tri, quad_path, p95_threshold=1e-5, max_threshold=1e-4)
+    assert third["passed"], third
+    quality = quality_metrics(quad_path)
+    assert np.isclose(quality["scaled_jacobian"]["min"], 1.0)
+    assert quality["planarity_normalized_by_mean_edge"]["max"] < 1e-12
+
+
+def test_gate1_requires_a_valid_reference():
+    candidate = {
+        "zero_count": 0,
+        "flip_count": 0,
+        "near_zero_count": 0,
+        "p01_normalized_absolute_area": 1.0,
+        "face_count": 1,
+        "zero_face_ids": [],
+    }
+    result = gate1(None, candidate, miq_returncode=0)
+    assert not result["passed"]
+    assert result["reasons"] == ["reference UV diagnostics unavailable"]
+
+
+def test_gate1_rejects_relocated_zero_face_with_unchanged_count():
+    shared = {
+        "face_count": 3,
+        "zero_count": 1,
+        "flip_count": 0,
+        "near_zero_count": 0,
+        "p01_normalized_absolute_area": 1.0,
+    }
+    reference = {**shared, "zero_face_ids": [0]}
+    candidate = {**shared, "zero_face_ids": [1]}
+    result = gate1(reference, candidate, miq_returncode=0)
+    assert not result["passed"]
+    assert result["reference_zero_face_ids"] == [0]
+    assert result["candidate_zero_face_ids"] == [1]
+    assert result["added_zero_face_ids"] == [1]
+    assert result["reasons"] == [
+        "candidate adds zero-area UV faces relative to reference"
+    ]
+
+
+def test_gate2_rejects_concave_or_inverted_quad(tmp_path):
+    triangles = []
+    for a, b, c, d in CUBE_QUADS:
+        triangles.extend([(a, b, c), (a, c, d)])
+    tri = load_triangle_obj(
+        write_obj(tmp_path / "cube_input.obj", CUBE_VERTICES, triangles)
+    )
+    damaged = list(CUBE_VERTICES)
+    damaged[6] = (-0.1047435, -1.7013054, 1.1728858)
+    quad_path = write_obj(tmp_path / "cube_concave.obj", damaged, CUBE_QUADS)
+    result = gate2(tri, quad_path)
+    assert not result["passed"]
+    assert result["diagnostics"]["invalid_corner_orientation_face_ids"]
+
+
+def test_surface_p95_is_maximum_of_directional_p95(tmp_path, monkeypatch):
+    triangles = []
+    for a, b, c, d in CUBE_QUADS:
+        triangles.extend([(a, b, c), (a, c, d)])
+    tri = load_triangle_obj(
+        write_obj(tmp_path / "surface_input.obj", CUBE_VERTICES, triangles)
+    )
+    quad = load_polygon_obj(
+        write_obj(tmp_path / "surface_output.obj", CUBE_VERTICES, CUBE_QUADS)
+    )
+    calls = 0
+
+    def fake_distances(points, *args, **kwargs):
+        nonlocal calls
+        values = np.ones(len(points), dtype=np.float64)
+        if calls == 0:
+            high_count = int(np.ceil(
+                0.06 * gates_module._SURFACE_MIN_AREA_SAMPLES
+            ))
+            values[:high_count] = 100.0
+        calls += 1
+        return values
+
+    monkeypatch.setattr(
+        "structural_pipeline.evaluation.gates._distances_to_mesh",
+        fake_distances,
+    )
+    diagnostics = surface_distance_diagnostics(tri, quad)
+    directional = max(
+        diagnostics["output_to_input"]["p95"],
+        diagnostics["input_to_output"]["p95"],
+    )
+    assert diagnostics["symmetric"]["p95"] == directional
+    assert diagnostics["symmetric"]["p95"] > diagnostics["pooled_diagnostic"]["p95"]
+
+
+def test_surface_sampling_uses_fixed_triangles_for_nonplanar_quad():
+    vertices = np.asarray([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0],
+    ])
+    triangles = np.asarray([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    samples = gates_module._surface_samples(vertices, triangles)
+    query = np.vstack((samples.area, samples.support))
+    distances = gates_module._distances_to_mesh(query, vertices, triangles)
+    assert np.max(distances) < 1e-12
+
+    old_quad_mean = np.mean(vertices, axis=0, keepdims=True)
+    old_distance = gates_module._distances_to_mesh(
+        old_quad_mean, vertices, triangles
+    )
+    assert old_distance[0] > 0.1
+
+
+def test_surface_sampling_population_is_area_controlled():
+    vertices = np.asarray([
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [32.0, 0.0, 0.0],
+        [30.0, 1.0, 0.0],
+    ])
+    triangles = np.asarray([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    samples = gates_module._surface_samples(vertices, triangles)
+    large_fraction = float(np.mean(samples.area_triangle_ids == 0))
+    assert 0.985 < large_fraction < 0.995
+
+
+def test_gate3_rejects_nonfinite_distance_backend(tmp_path, monkeypatch):
+    triangles = []
+    for a, b, c, d in CUBE_QUADS:
+        triangles.extend([(a, b, c), (a, c, d)])
+    tri = load_triangle_obj(
+        write_obj(tmp_path / "nan_input.obj", CUBE_VERTICES, triangles)
+    )
+    quad_path = write_obj(tmp_path / "nan_output.obj", CUBE_VERTICES, CUBE_QUADS)
+    monkeypatch.setattr(
+        "structural_pipeline.evaluation.gates._distances_to_mesh",
+        lambda *args, **kwargs: np.asarray([np.nan]),
+    )
+    result = gate3(tri, quad_path, p95_threshold=1e-5, max_threshold=1e-4)
+    assert not result["passed"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_quality_metrics_remain_finite_with_coincident_coordinates(tmp_path):
+    vertices = [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+    ]
+    path = write_obj(tmp_path / "coincident_quad.obj", vertices, [(0, 1, 2, 3)])
+    quality = quality_metrics(path)
+    jacobian = quality["scaled_jacobian"]
+    assert jacobian["min"] == -1.0
+    assert jacobian["invalid_corner_count"] > 0
+    assert jacobian["invalid_face_count"] == 1
+    assert np.isfinite(jacobian["mean"])
+
+
+def _diag(zero, bad):
+    return {
+        "face_count": max(4, zero, max(bad, default=-1) + 1),
+        "zero_count": zero,
+        "flip_count": 0,
+        "near_zero_count": 0,
+        "p01_normalized_absolute_area": 1.0,
+        "zero_face_ids": list(range(zero)),
+        "bad_face_ids": bad,
+    }
+
+
+def _evaluation(ids, diagnostics, path):
+    return MIQEvaluation(
+        tuple(sorted(ids)),
+        0,
+        diagnostics,
+        compatibility_key(diagnostics, miq_failed=False),
+        Path(path),
+        {"returncode": 0},
+    )
+
+
+def test_selection_removes_whole_low_confidence_field_arc(tetra_mesh, tmp_path, monkeypatch):
+    edge_geo, edge_field = tetra_mesh.edges[:2]
+    def arc(arc_id, source, edge, confidence):
+        return {
+            "arc_id": arc_id,
+            "source": source,
+            "vertices": list(edge),
+            "edges": [list(edge)],
+            "closed": False,
+            "length": float(np.linalg.norm(
+                tetra_mesh.vertices[edge[1]] - tetra_mesh.vertices[edge[0]]
+            )),
+            "confidence": confidence,
+            "incident_faces": list(tetra_mesh.edge_faces[edge]),
+            "patches": [0],
+            "fit_error": (
+                {
+                    "rms_normalized": 0.0,
+                    "normal_p95_deg": 0.0,
+                    "bic": 0.0,
+                }
+                if source == "geometry"
+                else None
+            ),
+            "evidence": {"fixture": True},
+        }
+    graph = {
+        "schema_version": "trimesh2quad.complete_structural_graph.v1",
+        "index_base": 0,
+        "mesh": {
+            "sha256": tetra_mesh.sha256,
+            "vertex_count": tetra_mesh.vertex_count,
+            "face_count": tetra_mesh.face_count,
+            "edge_count": tetra_mesh.edge_count,
+            "face_order": "obj",
+        },
+        "face_patch_ids": [0] * tetra_mesh.face_count,
+        "patches": [{"patch_id": 0}],
+        "arcs": [
+            arc("geo-0", "geometry", edge_geo, 0.9),
+            arc("field-0", "field", edge_field, 0.1),
+        ],
+        "candidate_edges": [list(edge_geo), list(edge_field)],
+    }
+    reference = _evaluation(set(), _diag(0, []), tmp_path / "reference")
+    def evaluate(ids):
+        damaged = "field-0" in ids
+        return _evaluation(
+            ids,
+            _diag(1 if damaged else 0, [0] if damaged else []),
+            tmp_path / ("-".join(sorted(ids)) or "empty"),
+        )
+    result = select_compatible_arcs(tetra_mesh, graph, reference, evaluate)
+    assert result["success"]
+    assert result["kept_arc_ids"] == ["geo-0"]
+    assert result["rejected"][0]["arc_id"] == "field-0"
+    assert result["rejected"][0]["arc"]["edges"] == [list(edge_field)]
+
+    def fake_run_miq(
+        mesh, pd1_path, pd2_path, out_dir, config, *, edges,
+        selected_arc_ids=(),
+    ):
+        ids = set(selected_arc_ids)
+        diagnostics = (
+            _diag(0, [])
+            if edges is None
+            else _diag(1 if "field-0" in ids else 0, [0] if "field-0" in ids else [])
+        )
+        return _evaluation(ids, diagnostics, out_dir)
+
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.selection.run_miq_only", fake_run_miq
+    )
+    output = tmp_path / "selection_bundle"
+    report = run_selection(
+        tetra_mesh, graph, tmp_path / "unused-pd1", tmp_path / "unused-pd2",
+        output, MIQConfig(executable=tmp_path / "unused-miq"),
+    )
+    selected = json.loads(
+        (output / "selected_structural_graph.json").read_text(encoding="utf-8")
+    )
+    assert selected["input_geometry_arc_count"] == 1
+    assert selected["input_field_arc_count"] == 1
+    assert selected["geometry_arc_count"] == 1
+    assert selected["field_arc_count"] == 0
+    assert selected["selection"]["selected_field_arc_count"] == 0
+    assert report["selected_geometry_arc_count"] == 1
+    assert report["selected_field_arc_count"] == 0
+    validate_structural_graph(
+        selected, tetra_mesh, require_unique_global_edges=False
+    )
+    damaged_selected = json.loads(json.dumps(selected))
+    damaged_selected["selection"]["selected_field_arc_count"] = 1
+    with pytest.raises(ContractError, match="selection.selected_field_arc_count"):
+        validate_structural_graph(
+            damaged_selected, tetra_mesh, require_unique_global_edges=False
+        )
+
+
+def _single_arc_graph(mesh):
+    edge = mesh.edges[0]
+    return {
+        "schema_version": "trimesh2quad.complete_structural_graph.v1",
+        "index_base": 0,
+        "mesh": {
+            "sha256": mesh.sha256,
+            "vertex_count": mesh.vertex_count,
+            "face_count": mesh.face_count,
+            "edge_count": mesh.edge_count,
+            "face_order": "obj",
+        },
+        "face_patch_ids": [0] * mesh.face_count,
+        "patches": [{"patch_id": 0}],
+        "arcs": [{
+            "arc_id": "geo-0",
+            "source": "geometry",
+            "vertices": list(edge),
+            "edges": [list(edge)],
+            "closed": False,
+            "length": float(np.linalg.norm(
+                mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
+            )),
+            "confidence": 0.5,
+            "incident_faces": list(mesh.edge_faces[edge]),
+            "patches": [0],
+            "fit_error": {
+                "rms_normalized": 0.0,
+                "normal_p95_deg": 0.0,
+                "bic": 0.0,
+            },
+            "evidence": {"fixture": True},
+        }],
+        "candidate_edges": [list(edge)],
+    }
+
+
+def _pd_inputs(mesh, tmp_path):
+    field = np.empty((mesh.face_count, 6), dtype=np.float64)
+    for face_id, normal in enumerate(mesh.face_normals):
+        axis = np.asarray([1.0, 0.0, 0.0])
+        if abs(float(normal @ axis)) > 0.9:
+            axis = np.asarray([0.0, 1.0, 0.0])
+        first = np.cross(normal, axis)
+        first /= np.linalg.norm(first)
+        second = np.cross(normal, first)
+        field[face_id] = np.r_[first, second]
+    pd1 = tmp_path / "PD1.txt"
+    pd2 = tmp_path / "PD2.txt"
+    write_pd_files(mesh, field, pd1, pd2)
+    return pd1, pd2
+
+
+def test_reference_miq_failure_publishes_evidence_and_cli_exits_three(
+    tetra_mesh, tmp_path
+):
+    graph_path = tmp_path / "complete_graph.json"
+    graph_path.write_text(
+        json.dumps(_single_arc_graph(tetra_mesh)), encoding="utf-8"
+    )
+    pd1, pd2 = _pd_inputs(tetra_mesh, tmp_path)
+    executable = tmp_path / "miq-fails"
+    executable.write_text("#!/bin/sh\nexit 9\n", encoding="utf-8")
+    executable.chmod(0o700)
+    output = tmp_path / "selection-reference-failure"
+
+    with pytest.raises(SystemExit) as stopped:
+        cli_main([
+            "select",
+            "--mesh", str(tetra_mesh.path),
+            "--pd1", str(pd1),
+            "--pd2", str(pd2),
+            "--graph", str(graph_path),
+            "--output", str(output),
+            "--miq-executable", str(executable),
+            "--near-zero-threshold", "1e-5",
+            "--backend-timeout", "2",
+        ])
+    assert stopped.value.code == 3
+    report = json.loads(
+        (output / "compatibility_report.json").read_text(encoding="utf-8")
+    )
+    assert not report["success"]
+    assert report["reference"]["returncode"] == 9
+    assert not report["selected_graph_published"]
+    assert report["diagnostic_input_graph_snapshot"] == "input_graph_snapshot.json"
+    assert (output / "input_graph_snapshot.json").is_file()
+    assert not (output / "selected_structural_graph.json").exists()
+    assert not (output / "selected_hard_edges.txt").exists()
+
+
+def test_all_worsening_loo_publishes_failure_without_consumable_selected_graph(
+    tetra_mesh, tmp_path, monkeypatch
+):
+    graph = _single_arc_graph(tetra_mesh)
+    pd1, pd2 = _pd_inputs(tetra_mesh, tmp_path)
+    executable = tmp_path / "unused-miq"
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o700)
+
+    def fake_miq(
+        mesh,
+        pd1_path,
+        pd2_path,
+        out_dir,
+        config,
+        *,
+        edges,
+        selected_arc_ids=(),
+    ):
+        directory = Path(out_dir)
+        directory.mkdir()
+        if edges is None:
+            diagnostics = _diag(0, [])
+        elif selected_arc_ids:
+            diagnostics = _diag(1, [0])
+        else:
+            diagnostics = _diag(2, [0])
+        key = compatibility_key(diagnostics, miq_failed=False)
+        record = {
+            "returncode": 0,
+            "selected_arc_ids": sorted(selected_arc_ids),
+            "uv_diagnostics": diagnostics,
+            "compatibility_key": list(key),
+        }
+        return MIQEvaluation(
+            tuple(sorted(selected_arc_ids)), 0, diagnostics, key, directory, record
+        )
+
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.selection.run_miq_only", fake_miq
+    )
+    output = tmp_path / "selection-loo-failure"
+    report = run_selection(
+        tetra_mesh,
+        graph,
+        pd1,
+        pd2,
+        output,
+        MIQConfig(executable=executable),
+    )
+    assert not report["success"]
+    assert "worsen compatibility" in report["failure"]
+    assert report["retained_arc_ids"] == ["geo-0"]
+    assert not report["selected_graph_published"]
+    assert not (output / "selected_structural_graph.json").exists()
+    assert not (output / "selected_hard_edges.txt").exists()
+    snapshot_path = output / "input_graph_snapshot.json"
+    assert load_structural_graph(snapshot_path, tetra_mesh)["arcs"]
+    iterations = [
+        json.loads(line)
+        for line in (output / "compatibility_iterations.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert iterations[-1]["event"] == "failure"
+
+    forged = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    forged["schema_version"] = "trimesh2quad.selected_structural_graph.v1"
+    forged["selection"] = {"success": False}
+    with pytest.raises(ContractError, match="successful selection"):
+        validate_structural_graph(
+            forged, tetra_mesh, require_unique_global_edges=False
+        )
