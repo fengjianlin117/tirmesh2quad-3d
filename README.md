@@ -16,6 +16,8 @@
 
 三个模块的来源快照记录在 [VERSION_SNAPSHOT.md](docs/VERSION_SNAPSHOT.md)。数据集、训练日志、模型权重、编译目录和实验产物不进入 Git。
 
+下一阶段的开发入口和 model4 修复验收计划见 [HANDOVER.md](docs/HANDOVER.md)。
+
 ## 完整数据流
 
 ```text
@@ -175,4 +177,3 @@ python tests/run_pytest.py -q
 ```
 
 NeurCross 的 geometry initialization 契约测试位于 `neurcross/tests/`。Backend 需要在配置好原生依赖的 Linux 环境中重新构建和运行。
-
