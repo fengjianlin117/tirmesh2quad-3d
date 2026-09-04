@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-import shutil
-import tempfile
 from typing import Any
 
 import numpy as np
@@ -15,12 +13,11 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import spsolve
 
 from ..core.io import (
-    ensure_new_output,
+    atomic_output_dir,
     load_triangle_obj,
-    rename_directory_noreplace,
     validate_structural_graph,
 )
-from ..core.mesh import Edge, TriangleMesh, canonical_edge
+from ..core.io import Edge, Mesh as TriangleMesh, canonical_edge
 from ..geometry.graph import GEOMETRY_SCHEMA_VERSION, validate_geometry_graph
 
 
@@ -451,9 +448,8 @@ def write_geo_init_outputs(
     """Publish NPZ, JSON metadata and an inspectable F x 6 text field."""
 
     validate_geo_init_result(mesh, result)
-    target = ensure_new_output(output_dir)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-    try:
+    target = Path(output_dir).expanduser().absolute()
+    with atomic_output_dir(target) as temporary:
         np.savez_compressed(
             temporary / "geometry_init.npz",
             schema_version=np.asarray(GEO_INIT_SCHEMA_VERSION),
@@ -516,13 +512,6 @@ def write_geo_init_outputs(
             json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
-        if target.exists():
-            raise FileExistsError(f"output directory appeared during write: {target}")
-        rename_directory_noreplace(temporary, target)
-    except BaseException:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
     return target
 
 

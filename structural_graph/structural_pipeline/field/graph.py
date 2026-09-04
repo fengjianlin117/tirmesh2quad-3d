@@ -2,9 +2,8 @@
 
 The implementation is deliberately CPU-only and independent of the MIQ/QEx
 executables.  It treats an arc as an atomic ordered chain of *real* mesh edges.
-The public functions accept either ``TriangleMesh`` from :mod:`.mesh`, a
-``{"vertices": ..., "faces": ...}`` mapping, or a mesh path.  Importing the
-project mesh loader is delayed so this module can also be tested in isolation.
+The public functions accept the canonical :class:`core.io.Mesh`, a
+``{"vertices": ..., "faces": ...}`` mapping, or a mesh path.
 """
 
 from __future__ import annotations
@@ -18,16 +17,14 @@ import hashlib
 import json
 import math
 import os
-import shutil
-import tempfile
 import time
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from ..core.io import (
+    atomic_output_dir,
     ContractError,
-    ensure_new_output,
     load_triangle_obj,
     validate_structural_graph,
 )
@@ -118,7 +115,6 @@ class TraceConfig:
     max_geometry_overlap_fraction: float = 0.20
     rounding_margin_threshold_deg: float = 1.0e-3
     require_closed_mesh: bool = True
-    trace_engine: str = "astar"
     initial_max_normalized_path_cost: float = 2.5
     progressive_widening_factor: float = 2.0
     port_prescore_threshold: float = 0.12
@@ -141,8 +137,6 @@ class TraceConfig:
             raise FieldCompletionError("minimum arc edge counts are invalid")
         if self.max_hops < 1 or self.max_states < 1:
             raise FieldCompletionError("trace limits must be positive")
-        if self.trace_engine not in {"astar", "legacy"}:
-            raise FieldCompletionError("trace_engine must be 'astar' or 'legacy'")
         if self.diagnostic_level not in {"summary", "full"}:
             raise FieldCompletionError("diagnostic_level must be 'summary' or 'full'")
         if self.initial_max_normalized_path_cost <= 0.0:
@@ -152,17 +146,11 @@ class TraceConfig:
 
 
 def _mesh_arrays(mesh: Any) -> tuple[np.ndarray, np.ndarray, Any]:
-    """Resolve supported mesh inputs without a module-level dependency."""
+    """Resolve supported mesh inputs through the canonical OBJ loader."""
 
     resolved = mesh
     if isinstance(mesh, (str, os.PathLike, Path)):
-        try:
-            from ..core.mesh import load_triangle_mesh
-        except (ImportError, AttributeError) as exc:
-            raise FieldCompletionError(
-                "mesh paths require structural_pipeline.core.mesh.load_triangle_mesh"
-            ) from exc
-        resolved = load_triangle_mesh(Path(mesh))
+        resolved = load_triangle_obj(Path(mesh))
     if isinstance(resolved, Mapping):
         if "vertices" not in resolved or "faces" not in resolved:
             raise FieldCompletionError("mesh mapping must contain vertices and faces")
@@ -829,171 +817,6 @@ class _Trace:
     alignment_errors: tuple[float, ...]
 
 
-def _reconstruct_trace(
-    label: int,
-    states_by_label: Mapping[int, tuple[int, int, int, int]],
-    parent_by_label: Mapping[int, int | None],
-    cost_by_label: Mapping[int, float],
-    penalty: float,
-    edge_alignment_by_label: Mapping[int, float],
-) -> _Trace:
-    states = []
-    current: int | None = label
-    while current is not None:
-        states.append(states_by_label[current])
-        current = parent_by_label[current]
-    states.reverse()
-    vertices = [int(states[0][0])] + [int(item[1]) for item in states]
-    faces = [int(item[2]) for item in states]
-    branches = [int(item[3]) for item in states]
-    labels = []
-    current = label
-    while current is not None:
-        labels.append(current)
-        current = parent_by_label[current]
-    labels.reverse()
-    errors = [float(edge_alignment_by_label[item]) for item in labels]
-    return _Trace(
-        tuple(vertices), tuple(faces), tuple(branches),
-        float(cost_by_label[label]), float(penalty), tuple(errors),
-    )
-
-
-def _lifted_dijkstra_legacy(
-    topology: FieldTopology,
-    field: NormalizedCrossField,
-    port: Mapping[str, Any],
-    patch_ids: np.ndarray,
-    target_vertices: set[int],
-    geometry_edges: set[tuple[int, int]],
-    penalty: float,
-    config: TraceConfig,
-) -> _Trace | None:
-    """Trace with deterministic nondominated history labels.
-
-    The physical lifted state alone is insufficient because the simple-path
-    constraint depends on which vertices a label has already visited.  Labels
-    at the same physical state are therefore merged only when one has no
-    greater cost/hop count *and* a subset of the other's visited vertices.
-    This retains a costlier history when it leaves a future vertex available.
-    ``max_states`` bounds the total number of created labels.
-    """
-
-    start, second = int(port["source_vertex"]), int(port["next_vertex"])
-    face, branch, patch = int(port["support_face"]), int(port["branch"]), int(port["patch"])
-    if start == second:
-        raise FieldCompletionError("a separatrix port cannot start with a self-loop")
-    state = (start, second, face, branch)
-    first_vector = topology.vertices[second] - topology.vertices[start]
-    first_length = float(np.linalg.norm(first_vector)); first_vector /= first_length
-    first_error = float(np.clip(1.0 - np.dot(first_vector, _branch_vector(field, face, branch)), 0.0, 2.0))
-    first_cost = first_length * (1.0 + penalty * first_error)
-    states_by_label = {0: state}
-    cost_by_label = {0: first_cost}
-    hops_by_label = {0: 1}
-    parent_by_label: dict[int, int | None] = {0: None}
-    edge_alignment_by_label = {0: first_error}
-    visited_by_label = {0: frozenset((start, second))}
-    labels_by_state: dict[tuple[int, int, int, int], list[int]] = {state: [0]}
-    active = {0: True}
-    queue: list[tuple[float, int, tuple[int, int, int, int], int]] = [
-        (first_cost, 1, state, 0)
-    ]
-    created = 1
-    while queue:
-        cost, _, current, label = heapq.heappop(queue)
-        if not active.get(label, False) or cost != cost_by_label[label]:
-            continue
-        previous, vertex, support_face, support_branch = current
-        current_hops = hops_by_label[label]
-        if vertex == start and current_hops >= config.min_loop_edges:
-            return _reconstruct_trace(
-                label, states_by_label, parent_by_label, cost_by_label,
-                penalty, edge_alignment_by_label,
-            )
-        if vertex in target_vertices:
-            if current_hops >= config.min_open_edges:
-                return _reconstruct_trace(
-                    label, states_by_label, parent_by_label, cost_by_label,
-                    penalty, edge_alignment_by_label,
-                )
-            # A separatrix may not pass through a singularity/geometry target.
-            continue
-        if current_hops >= config.max_hops:
-            continue
-        incoming = topology.vertices[vertex] - topology.vertices[previous]
-        incoming /= np.linalg.norm(incoming)
-        visited = visited_by_label[label]
-        for raw_next_vertex in topology.vertex_neighbors[vertex]:
-            next_vertex = int(raw_next_vertex)
-            if next_vertex == previous:
-                continue
-            closes_source_loop = next_vertex == start
-            if closes_source_loop:
-                if current_hops + 1 < config.min_loop_edges:
-                    continue
-            elif next_vertex in visited:
-                continue
-            edge = (min(vertex, next_vertex), max(vertex, next_vertex))
-            # Geometry edges are termination boundaries, never a track to overlap.
-            if edge in geometry_edges:
-                continue
-            outgoing = topology.vertices[next_vertex] - topology.vertices[vertex]
-            length = float(np.linalg.norm(outgoing)); direction = outgoing / length
-            for next_face in _incident_edge_faces(topology, vertex, next_vertex):
-                if int(patch_ids[next_face]) != patch:
-                    continue
-                transported = _transport_branch_around_vertex(
-                    topology, field, support_face, next_face, vertex, support_branch, patch_ids)
-                if transported is None:
-                    continue
-                next_branch, _ = transported
-                alignment_error = float(np.clip(
-                    1.0 - np.dot(direction, _branch_vector(field, next_face, next_branch)), 0.0, 2.0))
-                turning_error = float(np.clip(1.0 - np.dot(incoming, direction), 0.0, 2.0))
-                step_cost = length * (1.0 + penalty * alignment_error + config.turning_penalty * turning_error)
-                next_state = (vertex, next_vertex, int(next_face), int(next_branch))
-                proposed = cost + step_cost
-                next_hops = current_hops + 1
-                next_visited = (
-                    visited if closes_source_loop else visited | {next_vertex}
-                )
-                existing_labels = labels_by_state.get(next_state, [])
-                dominated = any(
-                    active.get(other, False)
-                    and cost_by_label[other] <= proposed + 1.0e-15
-                    and hops_by_label[other] <= next_hops
-                    and visited_by_label[other].issubset(next_visited)
-                    for other in existing_labels
-                )
-                if dominated:
-                    continue
-                if created >= config.max_states:
-                    continue
-                for other in existing_labels:
-                    if (
-                        active.get(other, False)
-                        and proposed <= cost_by_label[other] + 1.0e-15
-                        and next_hops <= hops_by_label[other]
-                        and next_visited.issubset(visited_by_label[other])
-                    ):
-                        active[other] = False
-                next_label = created
-                created += 1
-                states_by_label[next_label] = next_state
-                cost_by_label[next_label] = proposed
-                hops_by_label[next_label] = next_hops
-                parent_by_label[next_label] = label
-                edge_alignment_by_label[next_label] = alignment_error
-                visited_by_label[next_label] = frozenset(next_visited)
-                labels_by_state.setdefault(next_state, []).append(next_label)
-                active[next_label] = True
-                heapq.heappush(
-                    queue, (proposed, next_hops, next_state, next_label)
-                )
-    return None
-
-
 class _LiftedTransitionCache:
     """Field/region-local transition cache shared by all port searches."""
 
@@ -1132,7 +955,7 @@ def _reconstruct_state_trace(
     )
 
 
-def _lifted_astar(
+def _lifted_dijkstra(
     topology: FieldTopology,
     field: NormalizedCrossField,
     port: Mapping[str, Any],
@@ -1223,56 +1046,6 @@ def _lifted_astar(
                 ),
             )
     return finish(None)
-
-
-def _lifted_dijkstra(
-    topology: FieldTopology,
-    field: NormalizedCrossField,
-    port: Mapping[str, Any],
-    patch_ids: np.ndarray,
-    target_vertices: set[int],
-    geometry_edges: set[tuple[int, int]],
-    penalty: float,
-    config: TraceConfig,
-    *,
-    transition_cache: _LiftedTransitionCache | None = None,
-    heuristic: _TargetHeuristic | None = None,
-    counters: OperationCounters | None = None,
-    normalized_cost_bound: float | None = None,
-) -> _Trace | None:
-    # Direct low-level callers without the production caches retain the legacy
-    # regression oracle.  The complete-graph production path always supplies
-    # shared caches and therefore uses A* by default.
-    if config.trace_engine == "legacy" or (
-        transition_cache is None
-        and heuristic is None
-        and counters is None
-        and normalized_cost_bound is None
-    ):
-        return _lifted_dijkstra_legacy(
-            topology,
-            field,
-            port,
-            patch_ids,
-            target_vertices,
-            geometry_edges,
-            penalty,
-            config,
-        )
-    return _lifted_astar(
-        topology,
-        field,
-        port,
-        patch_ids,
-        target_vertices,
-        geometry_edges,
-        penalty,
-        config,
-        transition_cache=transition_cache,
-        heuristic=heuristic,
-        counters=counters,
-        normalized_cost_bound=normalized_cost_bound,
-    )
 
 
 def _trace_edges(trace: _Trace) -> tuple[tuple[int, int], ...]:
@@ -1436,7 +1209,6 @@ def _config_dict(config: TraceConfig) -> dict[str, Any]:
         "max_geometry_overlap_fraction": config.max_geometry_overlap_fraction,
         "rounding_margin_threshold_deg": config.rounding_margin_threshold_deg,
         "require_closed_mesh": config.require_closed_mesh,
-        "trace_engine": config.trace_engine,
         "initial_max_normalized_path_cost": config.initial_max_normalized_path_cost,
         "progressive_widening_factor": config.progressive_widening_factor,
         "port_prescore_threshold": config.port_prescore_threshold,
@@ -1677,7 +1449,7 @@ def complete_field_graph(
             if trace is None:
                 # Progressive physical widening is reserved for high-value
                 # unresolved ports; it is not a huge fixed-hop fallback.
-                if prescore >= 0.55 and config.trace_engine == "astar":
+                if prescore >= 0.55:
                     counters.increment(counter_name)
                     trace = _lifted_dijkstra(
                         topology,
@@ -1965,35 +1737,6 @@ def _write_text_new(path: Path, payload: str) -> None:
         handle.flush(); os.fsync(handle.fileno())
 
 
-def _rename_directory_no_replace(source: Path, destination: Path) -> None:
-    """Atomically publish a directory with Linux ``RENAME_NOREPLACE``."""
-
-    if destination.exists() or destination.is_symlink():
-        raise FieldCompletionError(f"refusing to overwrite output directory: {destination}")
-    if os.name == "posix":
-        import ctypes
-        import errno
-        library = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(library, "renameat2", None)
-        if renameat2 is not None:
-            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-            renameat2.restype = ctypes.c_int
-            result = renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
-            if result == 0:
-                return
-            error = ctypes.get_errno()
-            if error == errno.EEXIST:
-                raise FieldCompletionError(f"refusing to overwrite output directory: {destination}")
-            if error not in (errno.ENOSYS, errno.EINVAL):
-                raise OSError(error, os.strerror(error), str(destination))
-        raise FieldCompletionError(
-            "atomic no-replace directory publication requires Linux renameat2"
-        )
-    if destination.exists() or destination.is_symlink():
-        raise FieldCompletionError(f"refusing to overwrite output directory: {destination}")
-    os.rename(source, destination)
-
-
 def _validate_export_arc(topology: FieldTopology, arc: Mapping[str, Any]) -> tuple[list[int], list[tuple[int, int]]]:
     vertices = [int(value) for value in arc.get("mesh_vertices", arc.get("vertices", []))]
     edges = [_canonical_edge(value) for value in arc.get("mesh_edges", arc.get("edges", []))]
@@ -2017,63 +1760,69 @@ def write_field_outputs(mesh: Any, result: Mapping[str, Any], output_dir: str | 
     topology = _ensure_topology(mesh)
     if "field_arcs" not in result or "complete_graph" not in result:
         raise FieldCompletionError("result must contain field_arcs and complete_graph documents")
+    destination = Path(os.path.abspath(os.fspath(Path(output_dir).expanduser())))
     try:
-        destination = ensure_new_output(output_dir)
+        with atomic_output_dir(destination) as temporary:
+            field_path = temporary / "field_arcs.json"
+            complete_path = temporary / "complete_structural_graph.json"
+            edges_path = temporary / "complete_candidate_edges.txt"
+            obj_path = temporary / "complete_graph.obj"
+            _write_text_new(field_path, _json_text(result["field_arcs"]))
+            _write_text_new(complete_path, _json_text(result["complete_graph"]))
+            arcs = result["complete_graph"].get("arcs", [])
+            all_edges: set[tuple[int, int]] = set()
+            obj_lines = [
+                "# trimesh2quad complete structural graph",
+                "# OBJ indices below are one-based as required by OBJ",
+            ]
+            for vertex in topology.vertices:
+                obj_lines.append(
+                    f"v {vertex[0]:.17g} {vertex[1]:.17g} {vertex[2]:.17g}"
+                )
+            seen_ids: set[str] = set()
+            for number, arc in enumerate(arcs):
+                vertices, edges = _validate_export_arc(topology, arc)
+                all_edges.update(edges)
+                arc_id = str(
+                    arc.get("arc_id", arc.get("id", f"arc_{number:06d}"))
+                )
+                if arc_id in seen_ids:
+                    raise FieldCompletionError(
+                        f"duplicate arc id in complete graph: {arc_id}"
+                    )
+                seen_ids.add(arc_id)
+                safe_id = "".join(
+                    character
+                    if character.isalnum() or character in "._-"
+                    else "_"
+                    for character in arc_id
+                )
+                obj_lines.append(f"o {safe_id}")
+                obj_lines.append(
+                    "l " + " ".join(str(vertex + 1) for vertex in vertices)
+                )
+            declared = {
+                _canonical_edge(value)
+                for value in result["complete_graph"].get("candidate_edges", [])
+            }
+            if declared != all_edges:
+                raise FieldCompletionError(
+                    "complete graph candidate_edges do not exactly equal the arc edge union"
+                )
+            _write_text_new(
+                edges_path,
+                "".join(f"{first} {second}\n" for first, second in sorted(all_edges)),
+            )
+            _write_text_new(obj_path, "\n".join(obj_lines) + "\n")
+            for path in (field_path, complete_path, edges_path, obj_path):
+                if not path.is_file() or path.stat().st_size == 0:
+                    raise FieldCompletionError(
+                        f"failed to produce required artifact {path.name}"
+                    )
     except FileExistsError as exc:
         raise FieldCompletionError(
             f"refusing to overwrite output directory: {output_dir}"
         ) from exc
-    parent = destination.parent
-    temporary = Path(tempfile.mkdtemp(prefix=f".{destination.name}.", suffix=".tmp", dir=parent))
-    try:
-        field_path = temporary / "field_arcs.json"
-        complete_path = temporary / "complete_structural_graph.json"
-        edges_path = temporary / "complete_candidate_edges.txt"
-        obj_path = temporary / "complete_graph.obj"
-        _write_text_new(field_path, _json_text(result["field_arcs"]))
-        _write_text_new(complete_path, _json_text(result["complete_graph"]))
-        arcs = result["complete_graph"].get("arcs", [])
-        all_edges: set[tuple[int, int]] = set()
-        obj_lines = ["# trimesh2quad complete structural graph", "# OBJ indices below are one-based as required by OBJ"]
-        for vertex in topology.vertices:
-            obj_lines.append(f"v {vertex[0]:.17g} {vertex[1]:.17g} {vertex[2]:.17g}")
-        seen_ids: set[str] = set()
-        for number, arc in enumerate(arcs):
-            vertices, edges = _validate_export_arc(topology, arc)
-            all_edges.update(edges)
-            arc_id = str(arc.get("arc_id", arc.get("id", f"arc_{number:06d}")))
-            if arc_id in seen_ids:
-                raise FieldCompletionError(f"duplicate arc id in complete graph: {arc_id}")
-            seen_ids.add(arc_id)
-            safe_id = "".join(character if character.isalnum() or character in "._-" else "_" for character in arc_id)
-            obj_lines.append(f"o {safe_id}")
-            obj_lines.append("l " + " ".join(str(vertex + 1) for vertex in vertices))
-        declared = {_canonical_edge(value) for value in result["complete_graph"].get("candidate_edges", [])}
-        if declared != all_edges:
-            raise FieldCompletionError("complete graph candidate_edges do not exactly equal the arc edge union")
-        _write_text_new(edges_path, "".join(f"{a} {b}\n" for a, b in sorted(all_edges)))
-        _write_text_new(obj_path, "\n".join(obj_lines) + "\n")
-        for path in (field_path, complete_path, edges_path, obj_path):
-            if not path.is_file() or path.stat().st_size == 0:
-                raise FieldCompletionError(f"failed to produce required artifact {path.name}")
-        if os.name != "nt":
-            descriptor = os.open(temporary, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        _rename_directory_no_replace(temporary, destination)
-        if os.name != "nt":
-            parent_descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(parent_descriptor)
-            finally:
-                os.close(parent_descriptor)
-
-    except Exception:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
     return {name: str(destination / name) for name in (
         "field_arcs.json", "complete_structural_graph.json",
         "complete_candidate_edges.txt", "complete_graph.obj")}

@@ -84,7 +84,7 @@ def _preset_support(arc: Mapping[str, Any]) -> tuple[int | None, float | None]:
 def _dihedral_angles(mesh: Mesh, edges: Iterable[tuple[int, int]]) -> list[float]:
     result = []
     for edge in edges:
-        faces = mesh.edge_faces.get(edge, ())
+        faces = mesh.edge_face_ids.get(edge, ())
         if len(faces) != 2:
             continue
         cosine = float(np.dot(mesh.face_normals[faces[0]], mesh.face_normals[faces[1]]))

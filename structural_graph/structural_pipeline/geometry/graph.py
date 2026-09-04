@@ -11,17 +11,15 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
-import shutil
-import tempfile
 import time
 from typing import Any, Iterable, Mapping
 
 import numpy as np
 from scipy.optimize import least_squares
 
-from ..core.io import ensure_new_output, rename_directory_noreplace
+from ..core.io import atomic_output_dir
 from ..core.cache import PersistentCache, cache_key
-from ..core.mesh import Edge, TriangleMesh, canonical_edge
+from ..core.io import Edge, Mesh as TriangleMesh, canonical_edge
 from ..diagnostics.performance import OperationCounters
 from .merge_queue import VersionedMergeQueue
 from .region_graph import RegionAdjacencyGraph
@@ -995,7 +993,6 @@ def _coalesce_invalid_final_regions(
             adjacency[left].add(right)
             adjacency[right].add(left)
     repaired = {key: set(value) for key, value in regions.items()}
-    next_region_id = max(repaired, default=-1) + 1
     for region_id in sorted(list(repaired), key=lambda key: min(repaired[key])):
         if region_id not in repaired:
             continue
@@ -1235,7 +1232,7 @@ def _trace_edge_group(edges: Iterable[Edge]) -> list[tuple[list[int], list[Edge]
         vertices = [start, neighbor]
         edge_path = [canonical_edge(start, neighbor)]
         remaining.remove(edge_path[-1])
-        previous, current = start, neighbor
+        current = neighbor
         while len(adjacency[current]) == 2:
             choices = [
                 candidate
@@ -1249,7 +1246,7 @@ def _trace_edge_group(edges: Iterable[Edge]) -> list[tuple[list[int], list[Edge]
             remaining.remove(next_edge)
             edge_path.append(next_edge)
             vertices.append(following)
-            previous, current = current, following
+            current = following
             if current == start:
                 break
         return vertices, edge_path, vertices[-1] == vertices[0]
@@ -1769,9 +1766,8 @@ def write_geometry_outputs(
     """Atomically publish the four required geometry products, without replace."""
 
     validate_geometry_graph(mesh, graph)
-    target = ensure_new_output(output_dir)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-    try:
+    target = Path(output_dir).expanduser().absolute()
+    with atomic_output_dir(target) as temporary:
         (temporary / "geometry_structural_graph.json").write_text(
             json.dumps(graph, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
@@ -1800,11 +1796,4 @@ def write_geometry_outputs(
         (temporary / "geometry_arcs.obj").write_text(
             "".join(obj_lines), encoding="utf-8"
         )
-        if target.exists():
-            raise FileExistsError(f"output directory appeared during write: {target}")
-        rename_directory_noreplace(temporary, target)
-    except BaseException:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
     return target

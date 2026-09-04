@@ -16,6 +16,8 @@
 
 三个模块的来源快照记录在 [VERSION_SNAPSHOT.md](docs/VERSION_SNAPSHOT.md)。数据集、训练日志、模型权重、编译目录和实验产物不进入 Git。
 
+Structural Graph 的当前完整算法、唯一生产路径和 2026-09-04 精简效果见 [STRUCTURAL_GRAPH_ALGORITHM.md](docs/STRUCTURAL_GRAPH_ALGORITHM.md)。
+
 下一阶段的开发入口和 model4 修复验收计划见 [HANDOVER.md](docs/HANDOVER.md)。
 
 ## 完整数据流

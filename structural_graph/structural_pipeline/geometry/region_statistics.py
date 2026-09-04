@@ -7,7 +7,7 @@ from typing import Iterable
 
 import numpy as np
 
-from ..core.mesh import TriangleMesh
+from ..core.io import Mesh as TriangleMesh
 
 
 @dataclass(frozen=True)

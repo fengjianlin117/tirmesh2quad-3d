@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Callable, Iterable, Mapping
 
-from ..core.io import ContractError, Mesh, validate_structural_graph
+from ..core.io import Mesh, validate_structural_graph
 from ..evaluation.gates import gate1
 from ..evaluation.uv import compatibility_key_json
 
@@ -99,7 +99,6 @@ def select_forward_batches(
     initial_arc_ids: Iterable[str] | None = None,
     soft_call_budget: int = 15,
     max_batch_split_depth: int = 6,
-    max_pair_trials: int = 4,
 ) -> dict[str, Any]:
     normalized = validate_structural_graph(graph, mesh, require_unique_global_edges=False)
     arcs = {arc_id(arc): arc for arc in normalized["arcs"]}
@@ -185,14 +184,19 @@ def select_forward_batches(
             final = evaluation
             return
         if len(compatible) == 1 or depth >= max_batch_split_depth:
-            identifier = compatible[0]
-            rejected.append(
-                {
-                    "arc_id": identifier,
-                    "reason": "forward_batch_miq_conflict",
-                    "arc": arcs[identifier],
-                }
+            reason = (
+                "forward_batch_miq_conflict"
+                if len(compatible) == 1
+                else "max_batch_split_depth"
             )
+            for identifier in compatible:
+                rejected.append(
+                    {
+                        "arc_id": identifier,
+                        "reason": reason,
+                        "arc": arcs[identifier],
+                    }
+                )
             return
         middle = len(compatible) // 2
         add_batch(compatible[:middle], depth + 1)
@@ -216,6 +220,5 @@ def select_forward_batches(
         "soft_budget_exceeded": calls > soft_call_budget,
         "static_conflict_edge_count": sum(map(len, conflicts.values())) // 2,
         "batch_count": len(batches),
-        "max_pair_trials": max_pair_trials,
         "candidate_to_selected_ratio": len(allowed) / max(len(selected), 1),
     }

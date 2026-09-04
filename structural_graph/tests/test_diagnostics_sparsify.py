@@ -22,7 +22,7 @@ def _arc(mesh, index, edge, *, support=2):
             mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
         )),
         "confidence": support / 3.0,
-        "incident_faces": list(mesh.edge_faces[edge]),
+        "incident_faces": list(mesh.edge_face_ids[edge]),
         "patches": [0],
         "fit_error": {
             "rms_normalized": 0.0,

@@ -71,7 +71,7 @@ model4 的 30° sharp 判据是质量验证后确定的通用几何配置。45°
 
 ## Field tracing 改造
 
-默认 `--trace-engine astar` 使用标准单标签 `best_cost[state] + parent[state] + finalized state`，不保存每条路径的 visited frozenset。旧实现保留为 `--trace-engine legacy`，仅用于回归。
+唯一 tracer 使用标准单标签 `best_cost[state] + parent[state] + finalized state`，不保存每条路径的 visited frozenset。旧多标签实现及命令行切换已在等价回归验证后删除。
 
 `_LiftedTransitionCache` 复用 incident edge/face、vertex face transport、lifted transition 和 region-state 信息。semantic targets 只包含 singularities、geometry arc endpoints、degree != 2 junctions、closed-loop anchors 与显式 attachment anchors；不会把结构线上每个细分顶点当作 target。KD-tree 到最近 target 的 Euclidean 距离提供 admissible heuristic。
 

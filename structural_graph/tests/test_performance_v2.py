@@ -128,13 +128,13 @@ def test_geometry_target_count_is_resolution_stable():
 
 
 def test_astar_uses_one_best_label_per_state():
-    source = inspect.getsource(field_graph._lifted_astar)
+    source = inspect.getsource(field_graph._lifted_dijkstra)
     assert "costs = {state: first_cost}" in source
     assert "labels_by_state" not in source
 
 
 def test_open_trace_does_not_store_path_history_frozensets():
-    assert "frozenset" not in inspect.getsource(field_graph._lifted_astar)
+    assert "frozenset" not in inspect.getsource(field_graph._lifted_dijkstra)
 
 
 def test_nominal_failure_skips_extra_penalty_traces():
@@ -190,6 +190,32 @@ def test_batch_failure_is_recursively_split(tmp_path, monkeypatch):
     result = select_forward_batches(mesh, graph, reference, lambda ids: _evaluation(ids, int(len(ids) > 2), tmp_path / ("x" + str(len(ids)))))
     assert any(item["event"] == "forward-batch" for item in result["iterations"])
     assert len(result["iterations"]) > 3
+
+
+def test_split_depth_limit_accounts_for_entire_failed_batch(tmp_path, monkeypatch):
+    from tests.test_gates_selection import _edge_arc, _graph_from_arcs
+
+    mesh = load_triangle_obj(_cube(tmp_path / "cube.obj").path)
+    arcs = [_edge_arc(mesh, f"a{i}", mesh.edges[i]) for i in range(4)]
+    graph = _graph_from_arcs(mesh, arcs)
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.forward_selection.build_conflict_graph",
+        lambda values: {key: set() for key in values},
+    )
+    reference = _evaluation(set(), 0, tmp_path / "reference")
+    result = select_forward_batches(
+        mesh,
+        graph,
+        reference,
+        lambda ids: _evaluation(ids, int(bool(ids)), tmp_path / str(len(ids))),
+        max_batch_split_depth=0,
+    )
+    rejected = {item["arc_id"] for item in result["rejected"]}
+    assert rejected == {arc["arc_id"] for arc in arcs}
+    assert all(
+        item["reason"] == "max_batch_split_depth"
+        for item in result["rejected"]
+    )
 
 
 def test_multi_gsize_is_not_run_for_every_intermediate_trial():

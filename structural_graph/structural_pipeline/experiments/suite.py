@@ -23,7 +23,6 @@ from ..core.io import (
     write_json,
     write_pd_files,
 )
-from ..core.mesh import load_triangle_mesh
 from ..evaluation.gates import SURFACE_THRESHOLDS
 from ..evaluation.uv import NEAR_ZERO_CANDIDATES
 from ..field.graph import (
@@ -314,13 +313,7 @@ def validate_suite_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     miq.validate()
     qex.validate()
     mesh = load_triangle_obj(paths["mesh"])
-    algorithm_mesh = load_triangle_mesh(paths["mesh"])
-    if (
-        mesh.sha256 != algorithm_mesh.sha256
-        or mesh.face_count != algorithm_mesh.n_faces
-        or mesh.vertex_count != algorithm_mesh.n_vertices
-    ):
-        raise ContractError("mesh loaders disagree on the input contract")
+    algorithm_mesh = mesh
     geometry = load_structural_graph(
         paths["geometry_graph"], mesh, require_unique_global_edges=True
     )

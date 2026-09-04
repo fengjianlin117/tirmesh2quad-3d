@@ -44,7 +44,6 @@ class MIQConfig:
     timeout_seconds: int = 7200
     soft_miq_call_budget: int = 15
     hard_miq_call_warning: int = 20
-    max_pair_trials: int = 4
     max_batch_split_depth: int = 6
     persistent_cache_dir: Path | None = None
     code_version: str = "working-tree"
@@ -62,6 +61,8 @@ class MIQConfig:
             raise ContractError("MIQ timeout_seconds must be a positive integer")
         if not 1 <= self.soft_miq_call_budget <= self.hard_miq_call_warning:
             raise ContractError("MIQ call budgets must satisfy 1 <= soft <= hard")
+        if type(self.max_batch_split_depth) is not int or self.max_batch_split_depth < 0:
+            raise ContractError("max_batch_split_depth must be a non-negative integer")
 
 
 @dataclass
@@ -266,296 +267,8 @@ def run_miq_only(
     )
 
 
-def expand_face_ring(mesh: Mesh, seeds: Iterable[int], rings: int) -> set[int]:
-    visited = {int(face) for face in seeds}
-    if any(face < 0 or face >= mesh.face_count for face in visited):
-        raise ContractError("bad UV face id is outside original OBJ face order")
-    frontier = set(visited)
-    for _ in range(rings):
-        frontier = {
-            neighbor
-            for face in frontier
-            for neighbor in mesh.face_adjacency[face]
-            if neighbor not in visited
-        }
-        if not frontier:
-            break
-        visited.update(frontier)
-    return visited
-
-
 def _arc_id(arc: Mapping[str, Any]) -> str:
     return str(arc.get("arc_id", arc.get("id")))
-
-
-def deletion_priority(arc: Mapping[str, Any]) -> tuple[float, float, int, str]:
-    """Frozen compatibility tie-break: weak, short, field, then stable id."""
-    return (
-        float(arc["confidence"]),
-        float(arc["length"]),
-        0 if arc["source"] == "field" else 1,
-        _arc_id(arc),
-    )
-
-
-def select_compatible_arcs(
-    mesh: Mesh,
-    graph: Mapping[str, Any],
-    reference: MIQEvaluation,
-    evaluate: Callable[[set[str]], MIQEvaluation],
-    *,
-    initial_arc_ids: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Pure selection loop. The evaluator makes it unit-testable without MIQ."""
-    normalized = validate_structural_graph(
-        graph, mesh, require_unique_global_edges=False
-    )
-    arcs = {_arc_id(arc): arc for arc in normalized["arcs"]}
-    if reference.returncode != 0 or reference.diagnostics is None:
-        return {
-            "success": False,
-            "failure": "reference MIQ failed; no compatibility comparison is valid",
-            "kept_arc_ids": sorted(arcs),
-            "rejected": [],
-            "iterations": [],
-            "final_evaluation": None,
-        }
-
-    kept = set(arcs) if initial_arc_ids is None else set(initial_arc_ids)
-    unknown = kept - set(arcs)
-    if unknown:
-        raise ContractError(
-            f"initial_arc_ids contains unknown arcs: {sorted(unknown)}"
-        )
-    rejected: list[dict[str, Any]] = []
-    iterations: list[dict[str, Any]] = []
-    current = evaluate(kept)
-    iteration = 0
-    while True:
-        current_gate = gate1(
-            reference.diagnostics,
-            current.diagnostics,
-            miq_returncode=current.returncode,
-        )
-        iterations.append(
-            {
-                "iteration": iteration,
-                "event": "state",
-                "kept_arc_ids": sorted(kept),
-                "compatibility_key": compatibility_key_json(current.key),
-                "gate1": current_gate,
-                "evaluation_directory": current.directory.name,
-                "evaluation_path_base": "selection_output/miq_evaluations",
-            }
-        )
-        if current_gate["passed"]:
-            return {
-                "success": True,
-                "failure": None,
-                "kept_arc_ids": sorted(kept),
-                "rejected": rejected,
-                "iterations": iterations,
-                "final_evaluation": current,
-            }
-        if not kept:
-            return {
-                "success": False,
-                "failure": "Gate 1 failed after every structural arc was removed",
-                "kept_arc_ids": [],
-                "rejected": rejected,
-                "iterations": iterations,
-                "final_evaluation": current,
-            }
-
-        if current.diagnostics is None:
-            bad_faces = set(range(mesh.face_count))
-        else:
-            bad_faces = set(map(int, current.diagnostics["bad_face_ids"]))
-            if not bad_faces:
-                bad_faces = set(range(mesh.face_count))
-
-        accepted: tuple[set[str], MIQEvaluation, str, list[dict[str, Any]]] | None = None
-        all_trials: list[dict[str, Any]] = []
-        for tier, face_scope in (
-            ("2-ring", expand_face_ring(mesh, bad_faces, 2)),
-            ("4-ring", expand_face_ring(mesh, bad_faces, 4)),
-            ("all-arcs", set(range(mesh.face_count))),
-        ):
-            candidate_ids = [
-                arc_id
-                for arc_id in kept
-                if set(map(int, arcs[arc_id]["incident_faces"])) & face_scope
-            ]
-            if tier == "all-arcs":
-                candidate_ids = list(kept)
-            candidate_ids.sort(key=lambda item: deletion_priority(arcs[item]))
-            tier_trials: list[tuple[set[str], MIQEvaluation]] = []
-            evaluated_removals: set[tuple[str, ...]] = set()
-
-            def trial(removals: Iterable[str], strategy: str) -> MIQEvaluation:
-                removed = tuple(sorted(set(removals)))
-                trial_kept = kept - set(removed)
-                evaluation = evaluate(trial_kept)
-                if removed not in evaluated_removals:
-                    evaluated_removals.add(removed)
-                    tier_trials.append((set(removed), evaluation))
-                    all_trials.append(
-                        {
-                            "tier": tier,
-                            "strategy": strategy,
-                            "removed_arc_ids": list(removed),
-                            "compatibility_key": compatibility_key_json(
-                                evaluation.key
-                            ),
-                            "evaluation_directory": evaluation.directory.name,
-                            "evaluation_path_base": "selection_output/miq_evaluations",
-                        }
-                    )
-                return evaluation
-
-            # A bad dense graph usually needs several weak constraints removed
-            # together.  Exponential prefixes find such a batch in logarithmic
-            # MIQ calls; individual LOO remains a completeness fallback.
-            prefix_sizes: list[int] = []
-            size = 1
-            while size < len(candidate_ids):
-                prefix_sizes.append(size)
-                size *= 2
-            if candidate_ids:
-                prefix_sizes.append(len(candidate_ids))
-            previous_size = 0
-            passing: tuple[int, MIQEvaluation] | None = None
-            for prefix_size in prefix_sizes:
-                evaluation = trial(
-                    candidate_ids[:prefix_size], "exponential-prefix"
-                )
-                candidate_gate = gate1(
-                    reference.diagnostics,
-                    evaluation.diagnostics,
-                    miq_returncode=evaluation.returncode,
-                )
-                if candidate_gate["passed"]:
-                    passing = (prefix_size, evaluation)
-                    break
-                previous_size = prefix_size
-
-            if passing is not None:
-                high, high_evaluation = passing
-                low = previous_size
-                # Compatibility is not mathematically monotone, so the final
-                # state is still checked.  Binary refinement is only a fast
-                # way to retain more arcs after a known passing prefix.
-                while high - low > 1:
-                    middle = (low + high) // 2
-                    evaluation = trial(
-                        candidate_ids[:middle], "passing-prefix-bisection"
-                    )
-                    candidate_gate = gate1(
-                        reference.diagnostics,
-                        evaluation.diagnostics,
-                        miq_returncode=evaluation.returncode,
-                    )
-                    if candidate_gate["passed"]:
-                        high, high_evaluation = middle, evaluation
-                    else:
-                        low = middle
-                accepted = (
-                    set(candidate_ids[:high]),
-                    high_evaluation,
-                    tier,
-                    all_trials,
-                )
-                break
-
-            feasible = [
-                (removed, evaluation)
-                for removed, evaluation in tier_trials
-                if evaluation.key <= current.key
-            ]
-            if feasible:
-                removed, evaluation = min(
-                    feasible,
-                    key=lambda item: (
-                        item[1].key,
-                        -len(item[0]),
-                        tuple(
-                            deletion_priority(arcs[arc_id])
-                            for arc_id in sorted(item[0])
-                        ),
-                    ),
-                )
-                accepted = (removed, evaluation, tier, all_trials)
-                break
-
-            for arc_id in candidate_ids:
-                removed = (arc_id,)
-                if tuple(sorted(removed)) in evaluated_removals:
-                    continue
-                evaluation = trial(removed, "single-arc-fallback")
-            feasible = [
-                (removed, evaluation)
-                for removed, evaluation in tier_trials
-                if evaluation.key <= current.key
-            ]
-            if feasible:
-                removed, evaluation = min(
-                    feasible,
-                    key=lambda item: (
-                        item[1].key,
-                        tuple(
-                            deletion_priority(arcs[arc_id])
-                            for arc_id in sorted(item[0])
-                        ),
-                    ),
-                )
-                accepted = (removed, evaluation, tier, all_trials)
-                break
-
-        if accepted is None:
-            iterations.append(
-                {
-                    "iteration": iteration,
-                    "event": "failure",
-                    "reason": "all whole-arc leave-one-out candidates worsen compatibility",
-                    "trials": all_trials,
-                }
-            )
-            return {
-                "success": False,
-                "failure": "all whole-arc leave-one-out candidates worsen compatibility",
-                "kept_arc_ids": sorted(kept),
-                "rejected": rejected,
-                "iterations": iterations,
-                "final_evaluation": current,
-            }
-        removed_ids, next_evaluation, tier, trials = accepted
-        for removed in sorted(removed_ids):
-            rejected.append(
-                {
-                    "iteration": iteration,
-                    "arc_id": removed,
-                    "reason": "whole-arc compatibility batch deletion",
-                    "search_tier": tier,
-                    "batch_size": len(removed_ids),
-                    "before_key": compatibility_key_json(current.key),
-                    "after_key": compatibility_key_json(next_evaluation.key),
-                    "arc": arcs[removed],
-                }
-            )
-        iterations.append(
-            {
-                "iteration": iteration,
-                "event": "delete",
-                "removed_arc_ids": sorted(removed_ids),
-                "search_tier": tier,
-                "before_key": compatibility_key_json(current.key),
-                "after_key": compatibility_key_json(next_evaluation.key),
-                "trials": trials,
-            }
-        )
-        kept.difference_update(removed_ids)
-        current = next_evaluation
-        iteration += 1
 
 
 def run_selection(
@@ -567,6 +280,7 @@ def run_selection(
     config: MIQConfig,
     *,
     prefilter_config: PrefilterConfig | None = None,
+    selector: Callable[..., dict[str, Any]] = select_forward_batches,
 ) -> dict[str, Any]:
     """Run reference + cached whole-arc selection and atomically publish all evidence."""
     selection_started = time.monotonic()
@@ -666,14 +380,6 @@ def run_selection(
                         )
             return cache[key]
 
-        # ``select_compatible_arcs`` remains the legacy regression oracle.  A
-        # deliberately injected selector (used by experiments/tests) is still
-        # honored; normal production runs use mandatory-first forward batches.
-        selector = (
-            select_compatible_arcs
-            if getattr(select_compatible_arcs, "__module__", __name__) != __name__
-            else select_forward_batches
-        )
         selection_kwargs: dict[str, Any] = {
             "initial_arc_ids": prefilter_kept,
         }
@@ -682,7 +388,6 @@ def run_selection(
                 {
                     "soft_call_budget": config.soft_miq_call_budget,
                     "max_batch_split_depth": config.max_batch_split_depth,
-                    "max_pair_trials": config.max_pair_trials,
                 }
             )
         result = selector(
@@ -906,7 +611,7 @@ def run_selection(
             "miq_evaluation_call_count": 1 + len(cache),
             "miq_backend_call_count": 1 + len(cache) - persistent_miq_hits,
             "miq_cache_hits": persistent_miq_hits,
-            "selection_policy": result.get("policy", "legacy-backward-v1"),
+            "selection_policy": result.get("policy", "injected-selector"),
             "candidate_to_selected_arc_ratio": (
                 pre_miq_arc_count / max(len(kept), 1)
             ),

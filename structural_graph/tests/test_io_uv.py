@@ -16,6 +16,7 @@ from structural_pipeline.core.io import (
     validate_structural_graph,
     write_pd_files,
 )
+from structural_pipeline.core.mesh import load_triangle_mesh
 from structural_pipeline.evaluation.uv import (
     compatibility_key,
     read_miq_uv,
@@ -23,6 +24,10 @@ from structural_pipeline.evaluation.uv import (
 )
 
 from conftest import TETRA_FACES, TETRA_VERTICES, write_obj
+
+
+def test_historical_mesh_loader_is_only_a_canonical_alias():
+    assert load_triangle_mesh is load_triangle_obj
 
 
 def test_json_reader_rejects_nonstandard_nonfinite_constants(tmp_path):
@@ -139,7 +144,7 @@ def test_graph_requires_real_ordered_unique_edges(tetra_mesh):
                 tetra_mesh.vertices[edge[1]] - tetra_mesh.vertices[edge[0]]
             )),
             "confidence": 0.5,
-            "incident_faces": list(tetra_mesh.edge_faces[edge]),
+            "incident_faces": list(tetra_mesh.edge_face_ids[edge]),
             "patches": [0],
             "fit_error": {
                 "rms_normalized": 0.0,

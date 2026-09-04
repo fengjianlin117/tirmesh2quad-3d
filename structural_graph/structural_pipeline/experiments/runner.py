@@ -21,7 +21,6 @@ from ..core.io import (
     ContractError,
     atomic_output_dir,
     decode_subprocess_output,
-    ensure_new_output,
     sha256_file,
     write_json,
 )

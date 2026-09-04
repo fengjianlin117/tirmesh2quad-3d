@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -37,7 +36,6 @@ def _miq_config(args: argparse.Namespace) -> MIQConfig:
         timeout_seconds=int(args.backend_timeout),
         soft_miq_call_budget=int(getattr(args, "soft_miq_call_budget", 15)),
         hard_miq_call_warning=int(getattr(args, "hard_miq_call_warning", 20)),
-        max_pair_trials=int(getattr(args, "max_pair_trials", 4)),
         max_batch_split_depth=int(getattr(args, "max_batch_split_depth", 6)),
         persistent_cache_dir=(
             None
@@ -54,10 +52,9 @@ def command_audit(args: argparse.Namespace) -> None:
 
 
 def command_geometry(args: argparse.Namespace) -> None:
-    from .core.mesh import load_triangle_mesh
     from .geometry.graph import extract_geometry_graph, write_geometry_outputs
 
-    mesh = load_triangle_mesh(args.mesh)
+    mesh = load_triangle_obj(args.mesh)
     graph = extract_geometry_graph(
         mesh,
         args.preset,
@@ -65,7 +62,7 @@ def command_geometry(args: argparse.Namespace) -> None:
         geometry_mode=args.geometry_mode,
         cache_dir=args.cache_dir,
     )
-    graph = validate_structural_graph(graph, load_triangle_obj(args.mesh))
+    graph = validate_structural_graph(graph, mesh)
     write_geometry_outputs(mesh, graph, args.output)
 
 
@@ -110,10 +107,7 @@ def command_geometry_sweep(args: argparse.Namespace) -> None:
         extract_geometry_graph,
         write_geometry_outputs,
     )
-    from .core.mesh import load_triangle_mesh
-
-    mesh = load_triangle_mesh(args.mesh)
-    contract_mesh = load_triangle_obj(args.mesh)
+    mesh = load_triangle_obj(args.mesh)
     fit_cache: dict[Any, Any] = {}
     segmentation_cache: dict[Any, Any] = {}
     with atomic_output_dir(args.output) as work:
@@ -128,7 +122,7 @@ def command_geometry_sweep(args: argparse.Namespace) -> None:
                 fit_cache=fit_cache,
                 segmentation_cache=segmentation_cache,
             )
-            graph = validate_structural_graph(graph, contract_mesh)
+            graph = validate_structural_graph(graph, mesh)
             elapsed = time.monotonic() - start
             write_geometry_outputs(mesh, graph, work / config.name)
             summaries.append(_geometry_graph_summary(graph, elapsed))
@@ -145,7 +139,7 @@ def command_geometry_sweep(args: argparse.Namespace) -> None:
                     "patch_count (minimize)",
                     "preset strictness (strict before balanced before permissive)",
                 ],
-                "mesh": contract_mesh.audit(),
+                "mesh": mesh.audit(),
                 "presets": summaries,
                 "cache": {
                     "fit_entry_count": len(fit_cache),
@@ -156,7 +150,6 @@ def command_geometry_sweep(args: argparse.Namespace) -> None:
 
 
 def command_geo_init(args: argparse.Namespace) -> None:
-    from .core.mesh import load_triangle_mesh
     from .initialization.geometry import (
         generate_geometry_initialization,
         write_geo_init_outputs,
@@ -165,7 +158,7 @@ def command_geo_init(args: argparse.Namespace) -> None:
     weight = float(args.connection_weight)
     if weight not in (10.0, 100.0, 1000.0):
         raise ValueError("connection weight must be one of 10, 100, 1000")
-    mesh = load_triangle_mesh(args.mesh)
+    mesh = load_triangle_obj(args.mesh)
     graph = read_json(args.geometry_graph)
     result = generate_geometry_initialization(
         mesh, graph, connection_weight=weight
@@ -179,19 +172,17 @@ def command_geo_init(args: argparse.Namespace) -> None:
 
 
 def command_complete(args: argparse.Namespace) -> None:
-    from .core.mesh import load_triangle_mesh
     from .field.graph import TraceConfig, complete_field_graph, write_field_outputs
 
-    mesh = load_triangle_mesh(args.mesh)
+    mesh = load_triangle_obj(args.mesh)
     field = load_field_array(args.field)
     geometry_graph = load_structural_graph(
         args.geometry_graph,
-        load_triangle_obj(args.mesh),
+        mesh,
         require_unique_global_edges=True,
     )
     config = TraceConfig(
         alignment_penalties=tuple(float(x) for x in args.alignment_penalties),
-        trace_engine=args.trace_engine,
         diagnostic_level=args.diagnostic_level,
     )
     result = complete_field_graph(
@@ -374,7 +365,6 @@ def _backend_options(parser: argparse.ArgumentParser, *, qex: bool) -> None:
     parser.add_argument("--backend-timeout", type=int, default=7200)
     parser.add_argument("--soft-miq-call-budget", type=int, default=15)
     parser.add_argument("--hard-miq-call-warning", type=int, default=20)
-    parser.add_argument("--max-pair-trials", type=int, default=4)
     parser.add_argument("--max-batch-split-depth", type=int, default=6)
     parser.add_argument("--cache-dir")
     parser.add_argument(
@@ -427,9 +417,6 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("--backend-singularities")
     complete.add_argument(
         "--alignment-penalties", nargs=3, required=True, type=float
-    )
-    complete.add_argument(
-        "--trace-engine", choices=("astar", "legacy"), default="astar"
     )
     complete.add_argument(
         "--diagnostic-level", choices=("summary", "full"), default="summary"

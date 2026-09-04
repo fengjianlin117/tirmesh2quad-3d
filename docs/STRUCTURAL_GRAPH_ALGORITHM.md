@@ -2,6 +2,20 @@
 
 本文描述当前 Structural Graph v2 从三角网格与四向场输入，到 geometry graph、complete graph、MIQ-compatible selected graph，以及最终 MIQ/QEx 验证的完整生产流程。
 
+## 2026-09-04 重构效果
+
+本轮重构没有改变公开 graph/field/backend 文件契约，重点是把已经验证过的实现收敛成单一路径：
+
+- OBJ 只解析一次；`core.io.Mesh` 是唯一网格表示，旧 `core.mesh` 仅保留薄兼容别名，不再有第二套解析与拓扑实现；
+- field trace 只保留单标签 lifted-state A*，删除旧多标签 tracer 和运行时切换；
+- MIQ whole-arc selection 只保留 mandatory-first forward batch 算法，删除旧的反向逐批删边算法和基于 `__module__` 的隐式分发；
+- geometry、field 和 initialization 输出统一使用同一个 no-replace 原子目录发布器；
+- 删除没有仓内调用方的 NeurCross OCN/U-Net 原型和重复 MIQ/QEx Python 提取脚本，quadrangulation 统一由 `backend/` 负责；
+- 修复 batch 到达最大拆分深度时只记录第一个失败 arc 的遗漏，现在每个候选都必然进入 selected 或 rejected；
+- 删除未生效的 `max_pair_trials` 参数，减少“配置看似有效、实际不参与算法”的误导。
+
+重构后本地完整回归为 123 passed、1 skipped；其余 7 项是 Windows 缺少 libigl、POSIX process-group/symlink 权限和直接执行 shell 脚本造成的既知环境差异，需以服务器 Linux 回归为最终结果。实验数据、模型权重和运行产物继续放在仓库外，不参与代码发布，也不会在没有明确范围时被批量删除。
+
 ## 1. 总体流程
 
 ```mermaid
@@ -268,7 +282,7 @@ semantic target heuristic cache
 
 ### 5.5 单标签 A*
 
-生产默认 `--trace-engine astar`。每个 state 只保存：
+生产只保留单标签 A* tracer。每个 state 只保存：
 
 ```text
 best_cost[state]
@@ -278,7 +292,7 @@ alignment_error[state]
 finalized state
 ```
 
-不保存每个 label 的完整 visited-vertex frozenset。Open trace 的正权最短路由 finalized state 保证。旧多标签 tracer 仅通过 `--trace-engine legacy` 用于回归。
+不保存每个 label 的完整 visited-vertex frozenset。Open trace 的正权最短路由由 finalized state 保证。旧多标签 tracer 及其运行时分支已经在等价回归验证后删除，避免同一问题维护两套实现。
 
 代价为 edge length 乘以 alignment/turning penalty。KD-tree 到最近 semantic target 的 Euclidean distance是不超过真实路径长度的 admissible heuristic。
 
@@ -378,7 +392,6 @@ Candidate 相对 reference 检查 MIQ return code、新增 zero/near-zero UV fac
 ```text
 soft_miq_call_budget  = 15
 hard_miq_call_warning = 20
-max_pair_trials       = 4
 max_batch_split_depth = 6
 ```
 
@@ -637,7 +650,7 @@ python -m structural_pipeline geometry \
 python -m structural_pipeline complete \
   --mesh input.obj --field cross_field.txt \
   --geometry-graph /path/to/run/geometry/geometry_structural_graph.json \
-  --alignment-penalties 1 4 16 --trace-engine astar \
+  --alignment-penalties 1 4 16 \
   --diagnostic-level summary --cache-dir /path/to/run/cache \
   --output /path/to/run/complete
 

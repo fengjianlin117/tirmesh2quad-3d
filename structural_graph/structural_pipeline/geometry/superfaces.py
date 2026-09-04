@@ -8,7 +8,7 @@ from typing import Iterable
 
 import numpy as np
 
-from ..core.mesh import Edge, TriangleMesh
+from ..core.io import Edge, Mesh as TriangleMesh
 from ..diagnostics.performance import OperationCounters
 
 

@@ -127,7 +127,7 @@ def _fixture(tmp_path: Path, *, terminal: bool = True):
             mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
         )),
         "confidence": 1.0,
-        "incident_faces": list(mesh.edge_faces[edge]),
+        "incident_faces": list(mesh.edge_face_ids[edge]),
         "patches": [0],
         "fit_error": {"rms_normalized": 0.0, "normal_p95_deg": 0.0, "bic": 0.0},
         "evidence": {"fixture": True},

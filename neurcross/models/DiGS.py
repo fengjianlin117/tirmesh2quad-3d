@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 from torch import distributions as dist
 
-from .encoder import SimplePointnet, ResnetPointnet
+from .encoder import SimplePointnet
 
 from .UNet import UNet_predict_angle
 
@@ -84,7 +84,6 @@ class Network(nn.Module):
                                         sphere_init_params=sphere_init_params)  # SIREN decoder
 
     def forward(self, non_mnfld_pnts, mnfld_pnts=None, near_points=None, only_nonmnfld=False, latent=None):
-        batch_size = non_mnfld_pnts.shape[0]
         if self.latent_size > 0 and self.encoder is not None:
             # encoder
             q_latent_mean, q_latent_std = self.encoder(mnfld_pnts)
@@ -179,7 +178,6 @@ class Network_predict_angle(nn.Module):
 
 
     def forward(self, non_mnfld_pnts, mnfld_pnts=None, near_points=None, angle_features=None, only_nonmnfld=False, latent=None):
-        batch_size = non_mnfld_pnts.shape[0]
         if self.latent_size > 0 and self.encoder is not None:
             # encoder
             q_latent_mean, q_latent_std = self.encoder(mnfld_pnts)

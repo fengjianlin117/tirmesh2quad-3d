@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +124,6 @@ def validate_edges(
 
 
 def graph_policy_edges(graph: dict[str, Any], policy: str) -> list[tuple[int, int]]:
-    nodes = graph["nodes"]
     edges: list[tuple[int, int]] = []
     for arc in graph["arcs"]:
         source = arc["source"]

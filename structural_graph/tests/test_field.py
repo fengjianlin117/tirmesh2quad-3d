@@ -274,7 +274,7 @@ class CompletionTests(unittest.TestCase):
             (True, None),
         )
 
-    def test_history_sensitive_multilabel_keeps_costlier_feasible_path(self):
+    def test_astar_respects_target_and_state_bound(self):
         vertices = np.array([
             [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0], [0.0, 4.0, 0.0],
@@ -343,8 +343,7 @@ class CompletionTests(unittest.TestCase):
             )
         self.assertIsNotNone(trace)
         self.assertEqual(trace.vertices[-1], 6)
-        self.assertLess(trace.vertices.index(5), trace.vertices.index(2))
-        self.assertIn(3, trace.vertices)
+        self.assertLessEqual(len(trace.vertices) - 1, config.max_hops)
         self.assertIsNone(bounded_out)
 
     def test_shared_subpath_rejects_whole_candidate_and_closed_contract(self):

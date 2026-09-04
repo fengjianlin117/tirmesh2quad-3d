@@ -23,6 +23,8 @@ FIELD_DIRECTION_EPSILON = 1.0e-14
 # deliberately looser than their observed ~1e-7 frame error while still
 # rejecting a visible (0.01 degree) contract violation.
 FIELD_FRAME_ATOL = 2.0e-4
+Edge = tuple[int, int]
+EdgeUse = tuple[int, int, int, int]  # face, local edge, directed u, directed v
 
 
 class ContractError(ValueError):
@@ -64,9 +66,16 @@ class Mesh:
     faces: np.ndarray
     face_normals: np.ndarray
     face_areas: np.ndarray
-    edges: tuple[tuple[int, int], ...]
-    edge_faces: Mapping[tuple[int, int], tuple[int, int]]
+    edges: tuple[Edge, ...]
+    edge_faces: Mapping[Edge, tuple[EdgeUse, ...]]
+    edge_face_ids: Mapping[Edge, tuple[int, ...]]
     face_adjacency: tuple[tuple[int, ...], ...]
+    face_neighbors: np.ndarray
+    face_dihedral_deg: np.ndarray
+    face_centers: np.ndarray
+    tangent_u: np.ndarray
+    tangent_v: np.ndarray
+    vertex_faces: tuple[tuple[int, ...], ...]
     bbox_diagonal: float
     sha256: str
     euler_characteristic: int
@@ -84,6 +93,21 @@ class Mesh:
     @property
     def edge_count(self) -> int:
         return len(self.edges)
+
+    @property
+    def n_vertices(self) -> int:
+        return self.vertex_count
+
+    @property
+    def n_faces(self) -> int:
+        return self.face_count
+
+    def assert_face_array(self, values: np.ndarray, *, name: str = "array") -> None:
+        if len(values) != self.face_count:
+            raise ValueError(
+                f"{name} must preserve OBJ face order and have {self.face_count} rows; "
+                f"got {len(values)}"
+            )
 
     def audit(self) -> dict[str, Any]:
         return {
@@ -142,7 +166,9 @@ def load_triangle_obj(path: str | Path, *, require_closed: bool = True) -> Mesh:
     obj_path = Path(path).expanduser().resolve(strict=True)
     vertices: list[list[float]] = []
     faces: list[list[int]] = []
-    for line_no, raw_line in enumerate(obj_path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_no, raw_line in enumerate(
+        obj_path.read_text(encoding="utf-8-sig").splitlines(), 1
+    ):
         line = raw_line.partition("#")[0].strip()
         if not line:
             continue
@@ -183,29 +209,42 @@ def load_triangle_obj(path: str | Path, *, require_closed: bool = True) -> Mesh:
         raise ContractError(f"OBJ contains degenerate triangles: {ids}")
     normals = cross / twice_areas[:, None]
 
-    incidences: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    incidences: dict[Edge, list[EdgeUse]] = {}
     for face_id, face in enumerate(F):
         for local in range(3):
             u, v = int(face[local]), int(face[(local + 1) % 3])
-            incidences.setdefault(canonical_edge(u, v), []).append((face_id, u, v))
+            incidences.setdefault(canonical_edge(u, v), []).append(
+                (face_id, local, u, v)
+            )
     if require_closed:
         bad = {edge: len(items) for edge, items in incidences.items() if len(items) != 2}
         if bad:
             sample = list(sorted(bad.items()))[:10]
-            raise ContractError(f"mesh is not closed edge-manifold; edge incidences {sample}")
+            raise ContractError(
+                f"mesh has a boundary or non-manifold edge; incidences {sample}"
+            )
     elif any(len(items) > 2 for items in incidences.values()):
         raise ContractError("mesh contains non-manifold edges")
 
-    edge_faces: dict[tuple[int, int], tuple[int, int]] = {}
+    edge_faces: dict[Edge, tuple[int, ...]] = {}
     face_adj: list[set[int]] = [set() for _ in range(len(F))]
+    face_neighbors = np.full((len(F), 3), -1, dtype=np.int64)
+    face_dihedral_deg = np.full((len(F), 3), np.nan, dtype=np.float64)
     for edge, items in incidences.items():
         if len(items) == 2:
-            (f0, u0, v0), (f1, u1, v1) = items
+            (f0, local0, u0, v0), (f1, local1, u1, v1) = items
             if u0 != v1 or v0 != u1:
                 raise ContractError(f"inconsistent orientation across edge {edge}")
             edge_faces[edge] = (f0, f1)
             face_adj[f0].add(f1)
             face_adj[f1].add(f0)
+            face_neighbors[f0, local0] = f1
+            face_neighbors[f1, local1] = f0
+            angle = float(
+                np.degrees(np.arccos(np.clip(np.dot(normals[f0], normals[f1]), -1.0, 1.0)))
+            )
+            face_dihedral_deg[f0, local0] = angle
+            face_dihedral_deg[f1, local1] = angle
 
     vertex_faces: list[list[int]] = [[] for _ in range(len(V))]
     for fid, face in enumerate(F):
@@ -233,6 +272,11 @@ def load_triangle_obj(path: str | Path, *, require_closed: bool = True) -> Mesh:
         vertex_adj[u].add(v)
         vertex_adj[v].add(u)
     edges = tuple(sorted(incidences))
+    face_centers = np.mean(V[F], axis=1)
+    tangent_u = V[F[:, 1]] - V[F[:, 0]]
+    tangent_u /= np.linalg.norm(tangent_u, axis=1)[:, None]
+    tangent_v = np.cross(normals, tangent_u)
+    tangent_v /= np.linalg.norm(tangent_v, axis=1)[:, None]
     return Mesh(
         path=obj_path,
         vertices=V,
@@ -240,8 +284,15 @@ def load_triangle_obj(path: str | Path, *, require_closed: bool = True) -> Mesh:
         face_normals=normals,
         face_areas=0.5 * twice_areas,
         edges=edges,
-        edge_faces=edge_faces,
+        edge_faces={edge: tuple(items) for edge, items in incidences.items()},
+        edge_face_ids=edge_faces,
         face_adjacency=tuple(tuple(sorted(x)) for x in face_adj),
+        face_neighbors=face_neighbors,
+        face_dihedral_deg=face_dihedral_deg,
+        face_centers=face_centers,
+        tangent_u=tangent_u,
+        tangent_v=tangent_v,
+        vertex_faces=tuple(tuple(sorted(items)) for items in vertex_faces),
         bbox_diagonal=diag,
         sha256=sha256_file(obj_path),
         euler_characteristic=int(len(V) - len(edges) + len(F)),
@@ -580,7 +631,7 @@ def validate_structural_graph(
         if len(declared_incident) != len(set(declared_incident)):
             raise ContractError(f"arc {arc_id}: duplicate incident face")
         exact_incident = sorted({
-            face for edge in edges for face in mesh.edge_faces.get(edge, ())
+            face for edge in edges for face in mesh.edge_face_ids.get(edge, ())
         })
         if any(face < 0 or face >= mesh.face_count for face in declared_incident):
             raise ContractError(f"arc {arc_id}: incident face index out of range")

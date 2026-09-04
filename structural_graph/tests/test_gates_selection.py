@@ -27,8 +27,8 @@ from structural_pipeline.workflows.selection import (
     MIQConfig,
     MIQEvaluation,
     run_selection,
-    select_compatible_arcs,
 )
+from structural_pipeline.workflows.forward_selection import select_forward_batches
 from structural_pipeline.workflows.prefilter import prefilter_structural_arcs
 from structural_pipeline.evaluation.uv import compatibility_key
 
@@ -248,7 +248,7 @@ def _edge_arc(mesh, arc_id, edge, *, support=3, confidence=0.9):
             mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
         )),
         "confidence": confidence,
-        "incident_faces": list(mesh.edge_faces[edge]),
+        "incident_faces": list(mesh.edge_face_ids[edge]),
         "patches": [0],
         "fit_error": {
             "rms_normalized": 0.0,
@@ -361,7 +361,7 @@ def test_prefilter_rejects_isolated_two_edge_chain(tetra_mesh):
     }
 
 
-def test_batched_selection_uses_logarithmic_prefix_search(tetra_mesh, tmp_path):
+def test_batched_selection_accounts_for_every_candidate(tetra_mesh, tmp_path):
     # Reuse real edges while allowing arc overlap, as complete geometry/field
     # graphs do.  IDs and confidence establish a deterministic weak-first order.
     arcs = [
@@ -386,13 +386,15 @@ def test_batched_selection_uses_logarithmic_prefix_search(tetra_mesh, tmp_path):
             tmp_path / f"trial-{len(calls)}",
         )
 
-    result = select_compatible_arcs(
+    result = select_forward_batches(
         tetra_mesh, graph, reference, evaluate
     )
     assert result["success"]
-    assert len(result["kept_arc_ids"]) == 4
-    assert len(result["rejected"]) == 4
-    assert len(calls) <= 5
+    accounted = set(result["kept_arc_ids"]) | {
+        item["arc_id"] for item in result["rejected"]
+    }
+    assert accounted == {arc["arc_id"] for arc in arcs}
+    assert len(calls) <= 15
 
 
 def test_run_selection_rechecks_miq_after_postselection_fragment_cleanup(
@@ -423,16 +425,13 @@ def test_run_selection_rechecks_miq_after_postselection_fragment_cleanup(
         return _evaluation(set(selected_arc_ids), _diag(0, []), out_dir)
 
     monkeypatch.setattr(
-        "structural_pipeline.workflows.selection.select_compatible_arcs",
-        fake_select,
-    )
-    monkeypatch.setattr(
         "structural_pipeline.workflows.selection.run_miq_only", fake_run_miq
     )
     output = tmp_path / "postselection-cleanup"
     report = run_selection(
         tetra_mesh, graph, tmp_path / "PD1", tmp_path / "PD2", output,
         MIQConfig(executable=tmp_path / "miq"),
+        selector=fake_select,
     )
     assert report["success"]
     assert report["selected_arc_count"] == 0
@@ -459,7 +458,7 @@ def test_selection_removes_whole_low_confidence_field_arc(tetra_mesh, tmp_path, 
                 tetra_mesh.vertices[edge[1]] - tetra_mesh.vertices[edge[0]]
             )),
             "confidence": confidence,
-            "incident_faces": list(tetra_mesh.edge_faces[edge]),
+            "incident_faces": list(tetra_mesh.edge_face_ids[edge]),
             "patches": [0],
             "fit_error": (
                 {
@@ -498,7 +497,7 @@ def test_selection_removes_whole_low_confidence_field_arc(tetra_mesh, tmp_path, 
             _diag(1 if damaged else 0, [0] if damaged else []),
             tmp_path / ("-".join(sorted(ids)) or "empty"),
         )
-    result = select_compatible_arcs(tetra_mesh, graph, reference, evaluate)
+    result = select_forward_batches(tetra_mesh, graph, reference, evaluate)
     assert result["success"]
     assert result["kept_arc_ids"] == ["geo-0"]
     assert result["rejected"][0]["arc_id"] == "field-0"
@@ -569,7 +568,7 @@ def _single_arc_graph(mesh):
                 mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
             )),
             "confidence": 0.5,
-            "incident_faces": list(mesh.edge_faces[edge]),
+            "incident_faces": list(mesh.edge_face_ids[edge]),
             "patches": [0],
             "fit_error": {
                 "rms_normalized": 0.0,
