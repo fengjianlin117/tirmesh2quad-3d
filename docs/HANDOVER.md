@@ -1,66 +1,74 @@
 # TriMesh2Quad 3D 交接
 
-> 更新时间：2026-09-03（Asia/Shanghai）
-> 后端现行契约：方向场为必需输入，结构边为可选输入；只有提供非空结构边时才启用 hard features。旧实验名称和路径中的 `mode2/mode3` 仅是历史标识。
+> 更新时间：2026-09-04（Asia/Shanghai）
 
-## 当前状态
-
-- 三模块 monorepo：`neurcross/`、`structural_graph/`、`backend/`。
-- NeurCross 来源：geometry-initialization `contract_v2`，提交 `5732efd04a39b5b55418bdaff69a51882cacd540`。
-- Backend 来源：`backend-rewrite`，提交 `8f313b97b38457142474e75798ea897d491c7d49`。
-- 后端现已删除模式分发、自动尖锐边检测及两个旧运行脚本，统一入口为 `backend/scripts/run_backend.sh`。
-- `gsize` 仍由每个模型显式选择，统一入口和 Structural Graph CLI 均不提供固定默认值。
-- Structural Graph 当前测试：110 passed。
-- NeurCross geometry initialization 测试：32 passed。
-- 完整本机交接：`D:\NeurCross\handover.md`。
-- 详细问题数据：`STRUCTURAL_GRAPH_KNOWN_ISSUES.md`。
-
-## model4 核心证据
-
-model4 有 226 vertices、448 triangles、672 unique mesh edges。
-
-- strict geometry graph：106 个全平面 patch、198 arcs、202 edges。
-- 198 条 arc 中 194 条只有一条网格边，说明发生严重过分片。
-- field completion 接受 11 条 arcs、增加 37 条边，complete graph 共 239 条边。
-- 已验证 graph 只有 85 条边，并且这 85 条全部是自动 geometry graph 的子集。
-- 自动 graph 多出 154 条边，产生 478 个 face-local hard features；已验证 graph 只有 170 个。
-- 自动 graph 在 `gsize=30/50/80` 下 QEx 因 degenerate UV triangles 失败。
-- `gsize=120` 虽返回 0，但只有 18 vertices、13 quads、1236 bytes，非闭合且 feature alignment 为 0%，属于假成功。
-- 85-edge graph + `gsize=30`：844 个闭合纯四边形，feature alignment 97.18%。
-- 不提供结构边 + `gsize=30`：901 个纯四边形。
-
-根因集中在 geometry graph：strict 将模型拆成大量小 patch，所有 patch boundary 都成为 candidate；confidence 只记录不筛选。field completion 只与 geometry edges 求并集，无法移除错误边。跳过 whole-arc selection 后，全部 candidate 会成为 hard features。
-
-## 下一步
-
-1. 保留现有 model4 graph 和 backend 输出为失败基线，不覆盖。
-2. 给 arc 和全图补齐可审计诊断：长度、patch 面积、confidence、preset support、degree、junction、cycle rank、edge ratio。
-3. 比较 strict/balanced/permissive，不默认 strict。
-4. 以 whole arc 为选择原子，将 confidence/preset stability 真正用于 selection。
-5. 检查并强化 `structural_pipeline/workflows/selection.py` 的 MIQ compatibility gate。
-6. 后端只消费 selected graph 导出的可选结构边，不直接消费未经筛选的 complete graph。
-7. 区分程序返回成功与科学上有效的 quad mesh，拒绝 0/极小网格、退化 UV、错误边界、翻转和 0% alignment。
-8. model4 修复后对其他模型回归，禁止为单模型硬编码。
-
-## 验收
-
-- 从 `gsize=30` 开始，自适应尝试但不以增大 gsize 替代质量检查。
-- 输出数量级合理、pure quad、拓扑有效；闭合输入应无边界。
-- UV 不退化，3D quality 和 surface deviation 不显著劣于 85-edge graph。
-- feature alignment 应接近 97.18%，不能只看 MIQ/QEx 返回码。
-- 修改必须保持 Structural Graph 全套测试通过，并增加 oversegmentation 和 false-success 回归测试。
-
-## 关键远程文件
+## 当前生产路径
 
 ```text
-# 自动 graph
-/mnt/data2/trimesh2quad/research_runs/2026-08-28_remaining_six_full_graph_mode3/jobs/model4_tri/geometry/geometry_structural_graph.json
-/mnt/data2/trimesh2quad/research_runs/2026-08-28_remaining_six_full_graph_mode3/jobs/model4_tri/complete_graph/complete_structural_graph.json
-/mnt/data2/trimesh2quad/research_runs/2026-08-28_remaining_six_full_graph_mode3/jobs/model4_tri/complete_graph/complete_candidate_edges.txt
-
-# 已验证 graph
-/mnt/data2/trimesh2quad/research_runs/2026-08-28_model4_combined_v0_plus_arc3_mode3_adaptive/input/combined_v0_plus_arc3_edges.txt
-
-# 错误 1KB 网格
-/mnt/data2/trimesh2quad/research_runs/2026-08-28_remaining_six_full_graph_mode3/jobs/model4_tri/backend_attempts/gsize_120/quad.obj
+triangle OBJ
+  -> NeurCross：逐面 F x 6 四向场
+  -> Structural Graph：geometry graph + field completion + whole-arc selection
+  -> Backend：MIQ 参数化 -> QEx 提取 -> 3D/拓扑质量门
 ```
+
+后端只有一个公开入口 `backend/scripts/run_backend.sh`。方向场、输出目录和模型自适应 `gsize` 必填；selected structural edge file 是可选输入。没有非空结构边时不启用 hard features，也不再自动检测尖锐边。
+
+完整算法和本轮精简说明见 [STRUCTURAL_GRAPH_ALGORITHM.md](STRUCTURAL_GRAPH_ALGORITHM.md)。
+
+## 2026-09-04 重构状态
+
+- `core.io.Mesh` 和 `load_triangle_obj` 是唯一网格实现；`core.mesh` 只保留历史名称的薄兼容别名。
+- field completion 只保留单标签 lifted-state A*，不再运行时切换 legacy tracer。
+- whole-arc selection 只保留 mandatory-first forward batch 算法，不再隐式切换到旧反向删除器。
+- geometry、field、initialization 统一使用同一个 no-replace 原子输出目录实现。
+- 删除无仓内调用方的 NeurCross OCN/U-Net 原型、重复 MIQ/QEx Python 提取脚本和误提交的 UI 状态文件。
+- 修复 batch 达到最大拆分深度时遗漏 rejected arcs 的记账错误，并删除从未生效的 `max_pair_trials` 配置。
+- 重构提交 `fdf57c9`：39 files changed，284 insertions，2712 deletions，净减少 2428 行。
+
+接口 schema、OBJ 面序、F x 6 field、PD1/PD2、0-based structural edges 和后端参数契约均保持不变。研究运行器仍隔离在 `structural_pipeline/experiments/`，没有并入生产算法；数据集、checkpoint、训练日志和实验产物不进入 Git。
+
+## 验证结果
+
+服务器 Linux 环境（2026-09-04）：
+
+```text
+Structural Graph: 132 passed in 12.09s
+NeurCross:        32 passed, 1 third-party deprecation warning in 3.47s
+Backend:          run_backend.sh bash syntax check passed
+Static checks:    structural_graph/backend/neurcross pyflakes clean
+```
+
+Windows 本地完整回归中 124 项逻辑测试通过；其余 7 项依赖 Linux process group、symlink 权限、libigl 或直接执行 shell script，以服务器完整回归为准。
+
+## 代码与服务器
+
+```text
+GitHub:     https://github.com/fengjianlin117/tirmesh2quad-3d
+本地:       D:\NeurCross\.codex_publish\tirmesh2quad-3d
+服务器:     zym@10.8.176.167:48888
+部署根目录: /mnt/data2/trimesh2quad
+```
+
+服务器根 `.git` 是不完整历史目录，`backend/.git` 也是旧仓库遗留元数据，二者都不能作为 monorepo 发布源。GitHub `main` 是唯一代码基线；服务器使用 `git archive` 覆盖代码文件，保留 `data/`、`research_runs/`、环境和第三方依赖。
+
+服务器同时存在 `neurcross/` 和历史目录 `NeurCross/`。当前 monorepo 发布目标是小写 `neurcross/`；大写目录可能含历史训练资产，未确认前不要删除。
+
+连接时优先在管理员 PowerShell 中为 `10.8.176.167/32` 添加指向 WLAN 的临时路由。当前终端无法提升权限时，可只对单次 SSH/SCP 绑定 WLAN 源地址：
+
+```powershell
+ssh -o BatchMode=yes `
+  -o BindAddress=172.16.40.72 `
+  -p 48888 `
+  -i C:\Users\lenovo\.ssh\neurcross_server_ed25519 `
+  zym@10.8.176.167
+```
+
+实测 ED25519 主机指纹：`SHA256:LRyYUCLHf8ffZMCggkPN04hZBeycmMgmLHDyos8xqU4`。
+
+## 维护约束
+
+- 生产实现必须保持单一路径；新策略用显式依赖注入测试，不用 monkeypatch 元数据做运行时分发。
+- structural arc 是选择和删除的最小单位，只有 selected graph 的 edge union 可送入后端。
+- 进程返回 0 不是科学有效性结论；必须继续检查拓扑、UV、表面偏差、scaled Jacobian 和 feature alignment。
+- 输出目录必须预先不存在；不得覆盖已有实验结果。
+- 不要把同名实验目录视为可删数据。清理服务器产物前必须先明确路径、日期范围和保留策略。
