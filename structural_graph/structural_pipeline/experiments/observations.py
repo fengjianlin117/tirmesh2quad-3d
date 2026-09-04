@@ -162,7 +162,7 @@ def _validate_frozen(config: Any, config_sha: str, dataset_sha: str) -> dict[str
         raise ContractError("frozen field completion penalties differ")
     backend = _mapping(root, "backend", "frozen_config")
     miq = _mapping(backend, "miq", "frozen backend")
-    for key, expected in {"mode": 3, "gsize": 16, "feature_angle_deg": 41.0, "miq_iter": 0, "direct_round": 0}.items():
+    for key, expected in {"gsize": 16}.items():
         actual = miq.get(key)
         if actual != expected or type(actual) not in (int, float):
             raise ContractError(f"frozen MIQ {key} differs")
@@ -816,8 +816,7 @@ def _suite_protocol(report: Mapping[str, Any], mesh_id: str, split: str,
     if tuple(protocol.get("alignment_penalties", ())) != ALIGNMENT_PENALTIES:
         raise ContractError(f"{label} completion penalties mismatch")
     miq = _obj(protocol.get("miq"), f"{label}.miq")
-    for key, expected in {"mode": 3, "gsize": 16, "feature_angle_deg": 41.0,
-                          "miq_iter": 0, "direct_round": 0}.items():
+    for key, expected in {"gsize": 16}.items():
         if miq.get(key) != expected:
             raise ContractError(f"{label} MIQ {key} mismatch")
     if not _same(miq.get("near_zero_threshold"), frozen["near_zero_threshold"]):

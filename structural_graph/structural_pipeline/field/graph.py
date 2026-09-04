@@ -14,13 +14,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 import heapq
+import hashlib
 import json
 import math
 import os
 import shutil
 import tempfile
+import time
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from ..core.io import (
     ContractError,
@@ -28,6 +31,9 @@ from ..core.io import (
     load_triangle_obj,
     validate_structural_graph,
 )
+from ..core.cache import PersistentCache, cache_key
+from ..diagnostics.performance import OperationCounters
+from .duplicates import DuplicateBuckets
 
 
 QUARTER_TURN = math.pi / 2.0
@@ -107,11 +113,17 @@ class TraceConfig:
     min_persistence: float = 0.45
     min_open_edges: int = 2
     min_loop_edges: int = 4
-    max_hops: int = 4096
-    max_states: int = 500000
+    max_hops: int = 512
+    max_states: int = 100000
     max_geometry_overlap_fraction: float = 0.20
     rounding_margin_threshold_deg: float = 1.0e-3
     require_closed_mesh: bool = True
+    trace_engine: str = "astar"
+    initial_max_normalized_path_cost: float = 2.5
+    progressive_widening_factor: float = 2.0
+    port_prescore_threshold: float = 0.12
+    nominal_quality_max_alignment_error: float = 0.80
+    diagnostic_level: str = "summary"
 
     def __post_init__(self) -> None:
         penalties = tuple(float(x) for x in self.alignment_penalties)
@@ -129,6 +141,14 @@ class TraceConfig:
             raise FieldCompletionError("minimum arc edge counts are invalid")
         if self.max_hops < 1 or self.max_states < 1:
             raise FieldCompletionError("trace limits must be positive")
+        if self.trace_engine not in {"astar", "legacy"}:
+            raise FieldCompletionError("trace_engine must be 'astar' or 'legacy'")
+        if self.diagnostic_level not in {"summary", "full"}:
+            raise FieldCompletionError("diagnostic_level must be 'summary' or 'full'")
+        if self.initial_max_normalized_path_cost <= 0.0:
+            raise FieldCompletionError("initial_max_normalized_path_cost must be positive")
+        if self.progressive_widening_factor <= 1.0:
+            raise FieldCompletionError("progressive_widening_factor must exceed one")
 
 
 def _mesh_arrays(mesh: Any) -> tuple[np.ndarray, np.ndarray, Any]:
@@ -659,8 +679,25 @@ def _geometry_contract(topology: FieldTopology, graph: Mapping[str, Any]):
         if edge not in topology.edge_occurrences:
             raise FieldCompletionError(f"geometry graph references non-mesh edge {edge}")
         geometry_edges.add(edge)
-    geometry_vertices = {vertex for edge in geometry_edges for vertex in edge}
-    return patch_ids, graph_arcs, geometry_edges, geometry_vertices
+    edge_degree: dict[int, int] = defaultdict(int)
+    for first, second in geometry_edges:
+        edge_degree[first] += 1
+        edge_degree[second] += 1
+    semantic_vertices = {
+        vertex for vertex, degree in edge_degree.items() if degree != 2
+    }
+    for arc in graph_arcs:
+        vertices = arc.get("mesh_vertices", arc.get("vertices", []))
+        if not vertices:
+            continue
+        semantic_vertices.add(int(vertices[0]))
+        semantic_vertices.add(int(vertices[-1]))
+        if bool(arc.get("closed")):
+            semantic_vertices.add(min(map(int, vertices)))
+        for endpoint in arc.get("endpoints", []):
+            if isinstance(endpoint, Mapping) and "vertex" in endpoint:
+                semantic_vertices.add(int(endpoint["vertex"]))
+    return patch_ids, graph_arcs, geometry_edges, semantic_vertices
 
 
 def _incident_edge_faces(topology: FieldTopology, first: int, second: int) -> tuple[int, ...]:
@@ -822,7 +859,7 @@ def _reconstruct_trace(
     )
 
 
-def _lifted_dijkstra(
+def _lifted_dijkstra_legacy(
     topology: FieldTopology,
     field: NormalizedCrossField,
     port: Mapping[str, Any],
@@ -957,6 +994,287 @@ def _lifted_dijkstra(
     return None
 
 
+class _LiftedTransitionCache:
+    """Field/region-local transition cache shared by all port searches."""
+
+    def __init__(
+        self,
+        topology: FieldTopology,
+        field: NormalizedCrossField,
+        patch_ids: np.ndarray,
+        geometry_edges: set[tuple[int, int]],
+        turning_penalty: float,
+        counters: OperationCounters,
+    ) -> None:
+        self.topology = topology
+        self.field = field
+        self.patch_ids = patch_ids
+        self.geometry_edges = geometry_edges
+        self.turning_penalty = float(turning_penalty)
+        self.counters = counters
+        self.incident_edge_faces_cache: dict[tuple[int, int], tuple[int, ...]] = {}
+        self.vertex_face_transport_cache: dict[tuple[int, int, int, int], tuple[int, list[int]] | None] = {}
+        self.lifted_transition_cache: dict[
+            tuple[int, int, int, int],
+            tuple[tuple[tuple[int, int, int, int], float, float, float], ...],
+        ] = {}
+        self.region_state_graph_cache: dict[int, int] = defaultdict(int)
+
+    def transitions(
+        self, state: tuple[int, int, int, int]
+    ) -> tuple[tuple[tuple[int, int, int, int], float, float, float], ...]:
+        if state in self.lifted_transition_cache:
+            self.counters.increment("trace_cache_hits")
+            return self.lifted_transition_cache[state]
+        previous, vertex, support_face, support_branch = state
+        patch = int(self.patch_ids[support_face])
+        incoming = self.topology.vertices[vertex] - self.topology.vertices[previous]
+        incoming /= max(float(np.linalg.norm(incoming)), 1.0e-30)
+        result: list[tuple[tuple[int, int, int, int], float, float, float]] = []
+        for raw_next in self.topology.vertex_neighbors[vertex]:
+            next_vertex = int(raw_next)
+            if next_vertex == previous:
+                continue
+            edge = (min(vertex, next_vertex), max(vertex, next_vertex))
+            if edge in self.geometry_edges:
+                continue
+            if edge not in self.incident_edge_faces_cache:
+                self.incident_edge_faces_cache[edge] = _incident_edge_faces(
+                    self.topology, vertex, next_vertex
+                )
+            outgoing = self.topology.vertices[next_vertex] - self.topology.vertices[vertex]
+            length = float(np.linalg.norm(outgoing))
+            direction = outgoing / max(length, 1.0e-30)
+            for next_face in self.incident_edge_faces_cache[edge]:
+                if int(self.patch_ids[next_face]) != patch:
+                    continue
+                transport_key = (support_face, next_face, vertex, support_branch)
+                if transport_key not in self.vertex_face_transport_cache:
+                    self.vertex_face_transport_cache[transport_key] = _transport_branch_around_vertex(
+                        self.topology,
+                        self.field,
+                        support_face,
+                        next_face,
+                        vertex,
+                        support_branch,
+                        self.patch_ids,
+                    )
+                else:
+                    self.counters.increment("trace_cache_hits")
+                transported = self.vertex_face_transport_cache[transport_key]
+                if transported is None:
+                    continue
+                next_branch, _ = transported
+                alignment_error = float(
+                    np.clip(
+                        1.0
+                        - np.dot(
+                            direction,
+                            _branch_vector(self.field, next_face, next_branch),
+                        ),
+                        0.0,
+                        2.0,
+                    )
+                )
+                turning_error = float(
+                    np.clip(1.0 - np.dot(incoming, direction), 0.0, 2.0)
+                )
+                result.append(
+                    (
+                        (vertex, next_vertex, int(next_face), int(next_branch)),
+                        length,
+                        alignment_error,
+                        turning_error,
+                    )
+                )
+        result.sort(key=lambda item: item[0])
+        frozen = tuple(result)
+        self.lifted_transition_cache[state] = frozen
+        self.region_state_graph_cache[patch] += 1
+        return frozen
+
+
+class _TargetHeuristic:
+    def __init__(self, topology: FieldTopology, targets: set[int]) -> None:
+        self.targets = tuple(sorted(map(int, targets)))
+        self.tree = (
+            cKDTree(topology.vertices[list(self.targets)]) if self.targets else None
+        )
+        self.vertices = topology.vertices
+
+    def __call__(self, vertex: int) -> float:
+        if self.tree is None:
+            return 0.0
+        distance, _ = self.tree.query(self.vertices[int(vertex)], k=1)
+        return float(distance)
+
+
+def _reconstruct_state_trace(
+    state: tuple[int, int, int, int],
+    parents: Mapping[tuple[int, int, int, int], tuple[int, int, int, int] | None],
+    costs: Mapping[tuple[int, int, int, int], float],
+    errors: Mapping[tuple[int, int, int, int], float],
+    penalty: float,
+) -> _Trace:
+    states = []
+    current: tuple[int, int, int, int] | None = state
+    while current is not None:
+        states.append(current)
+        current = parents[current]
+    states.reverse()
+    return _Trace(
+        tuple([states[0][0]] + [item[1] for item in states]),
+        tuple(item[2] for item in states),
+        tuple(item[3] for item in states),
+        float(costs[state]),
+        float(penalty),
+        tuple(float(errors[item]) for item in states),
+    )
+
+
+def _lifted_astar(
+    topology: FieldTopology,
+    field: NormalizedCrossField,
+    port: Mapping[str, Any],
+    patch_ids: np.ndarray,
+    target_vertices: set[int],
+    geometry_edges: set[tuple[int, int]],
+    penalty: float,
+    config: TraceConfig,
+    *,
+    transition_cache: _LiftedTransitionCache | None = None,
+    heuristic: _TargetHeuristic | None = None,
+    counters: OperationCounters | None = None,
+    normalized_cost_bound: float | None = None,
+) -> _Trace | None:
+    """Standard single-label A* over physical lifted states."""
+
+    counters = counters or OperationCounters()
+    transition_cache = transition_cache or _LiftedTransitionCache(
+        topology, field, patch_ids, geometry_edges, config.turning_penalty, counters
+    )
+    heuristic = heuristic or _TargetHeuristic(topology, target_vertices)
+    start, second = int(port["source_vertex"]), int(port["next_vertex"])
+    face, branch = int(port["support_face"]), int(port["branch"])
+    state = (start, second, face, branch)
+    vector = topology.vertices[second] - topology.vertices[start]
+    length = float(np.linalg.norm(vector))
+    direction = vector / max(length, 1.0e-30)
+    first_error = float(
+        np.clip(1.0 - np.dot(direction, _branch_vector(field, face, branch)), 0.0, 2.0)
+    )
+    first_cost = length * (1.0 + penalty * first_error)
+    costs = {state: first_cost}
+    hops = {state: 1}
+    parents: dict[tuple[int, int, int, int], tuple[int, int, int, int] | None] = {state: None}
+    errors = {state: first_error}
+    queue = [(first_cost + heuristic(second), first_cost, 1, state)]
+    finalized: set[tuple[int, int, int, int]] = set()
+    cost_bound = (
+        float("inf")
+        if normalized_cost_bound is None
+        else normalized_cost_bound * max(topology.bbox_diagonal, 1.0e-30)
+    )
+    expanded_this_trace = 0
+    counters.increment("AStar_trace_count")
+
+    def finish(result: _Trace | None) -> _Trace | None:
+        counters.set(
+            "AStar_states_expanded_max",
+            max(counters.get("AStar_states_expanded_max"), expanded_this_trace),
+        )
+        return result
+
+    while queue:
+        counters.set("AStar_queue_peak", max(counters.get("AStar_queue_peak"), len(queue)))
+        _, cost, current_hops, current = heapq.heappop(queue)
+        if current in finalized or cost != costs.get(current):
+            continue
+        finalized.add(current)
+        counters.increment("AStar_states_expanded")
+        expanded_this_trace += 1
+        _, vertex, _, _ = current
+        if vertex == start and current_hops >= config.min_loop_edges:
+            return finish(_reconstruct_state_trace(current, parents, costs, errors, penalty))
+        if vertex in target_vertices:
+            if current_hops >= config.min_open_edges:
+                return finish(_reconstruct_state_trace(current, parents, costs, errors, penalty))
+            continue
+        if current_hops >= config.max_hops or len(costs) >= config.max_states:
+            continue
+        for next_state, edge_length, alignment_error, turning_error in transition_cache.transitions(current):
+            proposed = cost + edge_length * (
+                1.0 + penalty * alignment_error + config.turning_penalty * turning_error
+            )
+            if proposed > cost_bound or proposed >= costs.get(next_state, float("inf")):
+                continue
+            next_hops = current_hops + 1
+            costs[next_state] = proposed
+            hops[next_state] = next_hops
+            parents[next_state] = current
+            errors[next_state] = alignment_error
+            heapq.heappush(
+                queue,
+                (
+                    proposed + heuristic(next_state[1]),
+                    proposed,
+                    next_hops,
+                    next_state,
+                ),
+            )
+    return finish(None)
+
+
+def _lifted_dijkstra(
+    topology: FieldTopology,
+    field: NormalizedCrossField,
+    port: Mapping[str, Any],
+    patch_ids: np.ndarray,
+    target_vertices: set[int],
+    geometry_edges: set[tuple[int, int]],
+    penalty: float,
+    config: TraceConfig,
+    *,
+    transition_cache: _LiftedTransitionCache | None = None,
+    heuristic: _TargetHeuristic | None = None,
+    counters: OperationCounters | None = None,
+    normalized_cost_bound: float | None = None,
+) -> _Trace | None:
+    # Direct low-level callers without the production caches retain the legacy
+    # regression oracle.  The complete-graph production path always supplies
+    # shared caches and therefore uses A* by default.
+    if config.trace_engine == "legacy" or (
+        transition_cache is None
+        and heuristic is None
+        and counters is None
+        and normalized_cost_bound is None
+    ):
+        return _lifted_dijkstra_legacy(
+            topology,
+            field,
+            port,
+            patch_ids,
+            target_vertices,
+            geometry_edges,
+            penalty,
+            config,
+        )
+    return _lifted_astar(
+        topology,
+        field,
+        port,
+        patch_ids,
+        target_vertices,
+        geometry_edges,
+        penalty,
+        config,
+        transition_cache=transition_cache,
+        heuristic=heuristic,
+        counters=counters,
+        normalized_cost_bound=normalized_cost_bound,
+    )
+
+
 def _trace_edges(trace: _Trace) -> tuple[tuple[int, int], ...]:
     return tuple((min(a, b), max(a, b)) for a, b in zip(trace.vertices[:-1], trace.vertices[1:]))
 
@@ -969,13 +1287,37 @@ def _atomic_trace_signature(trace: _Trace) -> tuple[tuple[int, int], ...]:
         return edges
     if trace.vertices[0] != trace.vertices[-1]:
         return min(edges, tuple(reversed(edges)))
-    variants = []
-    for oriented in (edges, tuple(reversed(edges))):
-        variants.extend(
-            oriented[offset:] + oriented[:offset]
-            for offset in range(len(oriented))
-        )
-    return min(variants)
+    forward = _minimal_rotation(edges)
+    reverse = _minimal_rotation(tuple(reversed(edges)))
+    return min(forward, reverse)
+
+
+def _minimal_rotation(
+    values: tuple[tuple[int, int], ...]
+) -> tuple[tuple[int, int], ...]:
+    """Booth's O(n) lexicographically minimal cyclic rotation."""
+
+    count = len(values)
+    if count < 2:
+        return values
+    doubled = values + values
+    first, second, offset = 0, 1, 0
+    while first < count and second < count and offset < count:
+        left, right = doubled[first + offset], doubled[second + offset]
+        if left == right:
+            offset += 1
+            continue
+        if left > right:
+            first = first + offset + 1
+            if first <= second:
+                first = second + 1
+        else:
+            second = second + offset + 1
+            if second <= first:
+                second = first + 1
+        offset = 0
+    start = min(first, second)
+    return doubled[start : start + count]
 
 
 def _edge_jaccard(first: _Trace, second: _Trace) -> float:
@@ -1032,9 +1374,22 @@ def _persistent_trace(traces: Sequence[_Trace], config: TraceConfig):
         "endpoint_agreement_fraction": endpoint_fraction, "representative_edge_overlap_mean": edge_overlap,
         "persistence": persistence,
         "penalty_traces": [
-            {"alignment_penalty": value.alignment_penalty, "endpoint": [value.vertices[0], value.vertices[-1]],
-             "edge_count": len(value.vertices) - 1, "cost": value.cost,
-             "edges": [list(edge) for edge in _trace_edges(value)]} for value in traces],
+            {
+                "alignment_penalty": value.alignment_penalty,
+                "endpoint": [value.vertices[0], value.vertices[-1]],
+                "edge_count": len(value.vertices) - 1,
+                "cost": value.cost,
+                "edge_chain_sha256": hashlib.sha256(
+                    repr(_trace_edges(value)).encode("utf-8")
+                ).hexdigest(),
+                **(
+                    {"edges": [list(edge) for edge in _trace_edges(value)]}
+                    if config.diagnostic_level == "full"
+                    else {}
+                ),
+            }
+            for value in traces
+        ],
     }
     if edge_overlap < config.min_edge_overlap:
         evidence["reason"] = "edge_overlap_instability"; return None, evidence
@@ -1081,6 +1436,12 @@ def _config_dict(config: TraceConfig) -> dict[str, Any]:
         "max_geometry_overlap_fraction": config.max_geometry_overlap_fraction,
         "rounding_margin_threshold_deg": config.rounding_margin_threshold_deg,
         "require_closed_mesh": config.require_closed_mesh,
+        "trace_engine": config.trace_engine,
+        "initial_max_normalized_path_cost": config.initial_max_normalized_path_cost,
+        "progressive_widening_factor": config.progressive_widening_factor,
+        "port_prescore_threshold": config.port_prescore_threshold,
+        "nominal_quality_max_alignment_error": config.nominal_quality_max_alignment_error,
+        "diagnostic_level": config.diagnostic_level,
     }
 
 
@@ -1121,6 +1482,9 @@ def complete_field_graph(
     *,
     config: TraceConfig | None = None,
     backend_singularities: Any | None = None,
+    counters: OperationCounters | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    code_version: str = "working-tree",
 ) -> dict[str, Any]:
     """Audit a field, trace persistent separatrices, and combine graph arcs.
 
@@ -1130,15 +1494,47 @@ def complete_field_graph(
     :func:`write_field_outputs` for no-overwrite publication.
     """
 
+    field_started = time.perf_counter()
     config = config or TraceConfig()
+    counters = counters or OperationCounters()
     topology = _ensure_topology(mesh)
+    raw_field_for_key = _field_array(field)
+    graph_for_key = _load_graph(geometry_graph)
+    mesh_hash = str(getattr(mesh, "sha256", "")) or hashlib.sha256(
+        np.asarray(topology.vertices).tobytes()
+        + np.asarray(topology.faces).tobytes()
+    ).hexdigest()
+    field_hash = hashlib.sha256(np.asarray(raw_field_for_key).tobytes()).hexdigest()
+    graph_hash = hashlib.sha256(
+        json.dumps(graph_for_key, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    persistent = PersistentCache(cache_dir) if cache_dir is not None else None
+    complete_cache_key = cache_key(
+        "field_completion",
+        mesh_sha256=mesh_hash,
+        field_sha256=field_hash,
+        config={"trace": _config_dict(config), "geometry_graph_hash": graph_hash},
+        code_version=code_version,
+    )
+    restored = (
+        persistent.get("field_completion", complete_cache_key)
+        if persistent is not None
+        else None
+    )
+    if isinstance(restored, Mapping) and "field_arcs" in restored and "complete_graph" in restored:
+        result = {"field_arcs": dict(restored["field_arcs"]), "complete_graph": dict(restored["complete_graph"])}
+        result["field_arcs"].setdefault("cache", persistent.report())
+        result["complete_graph"].setdefault("cache", persistent.report())
+        return result
     if config.require_closed_mesh and not topology.closed:
         raise FieldCompletionError("field completion v1 requires a closed oriented manifold triangle mesh")
+    audit_started = time.perf_counter()
     normalized = normalize_cross_field(topology, field)
     audit = audit_singularities(
         topology, normalized,
         rounding_margin_threshold_deg=config.rounding_margin_threshold_deg)
-    graph = _load_graph(geometry_graph)
+    audit_elapsed = time.perf_counter() - audit_started
+    graph = graph_for_key
     contract_mesh_path: Any | None = None
     if isinstance(mesh, (str, os.PathLike, Path)):
         contract_mesh_path = mesh
@@ -1163,10 +1559,12 @@ def complete_field_graph(
                 raise FieldCompletionError(f"geometry graph mesh {key} does not match the input mesh")
     singularity_by_vertex = {int(item["vertex"]): item for item in audit.singularities}
     singular_vertices = set(singularity_by_vertex)
+    counters.set("singularity_count", len(singular_vertices))
     all_ports: list[dict[str, Any]] = []
     for singularity in audit.singularities:
         all_ports.extend(_separatrix_ports(topology, normalized, singularity, patch_ids))
     all_ports.sort(key=lambda item: (item["source_vertex"], item["port_id"]))
+    counters.set("port_count", len(all_ports))
     accepted: list[dict[str, Any]] = []
     rejections: list[dict[str, Any]] = []
     signatures: set[tuple[tuple[int, int], ...]] = set()
@@ -1179,24 +1577,188 @@ def complete_field_graph(
             raise FieldCompletionError(f"duplicate geometry arc id: {geometry_id}")
         reserved_arc_ids.add(geometry_id)
     next_field_arc_id = 0
+    transition_cache = _LiftedTransitionCache(
+        topology,
+        normalized,
+        patch_ids,
+        geometry_edges,
+        config.turning_penalty,
+        counters,
+    )
+    heuristic_cache: dict[tuple[int, ...], _TargetHeuristic] = {}
+    duplicate_buckets = DuplicateBuckets(topology.bbox_diagonal, counters)
 
+    tracing_started = time.perf_counter()
     for port in all_ports:
         targets = (singular_vertices | geometry_vertices) - {int(port["source_vertex"])}
+        patch_face_count = int(np.count_nonzero(patch_ids == int(port["patch"])))
+        prescore = float(
+            np.clip(
+                0.65 * float(port.get("initial_alignment", 0.0))
+                + 0.20 * min(1.0, patch_face_count / max(topology.n_faces * 0.10, 1.0))
+                + 0.15
+                * min(
+                    1.0,
+                    float(port.get("rounding_margin_degrees", 0.0))
+                    / max(config.rounding_margin_threshold_deg * 10.0, 1.0e-12),
+                ),
+                0.0,
+                1.0,
+            )
+        )
+        if not targets:
+            counters.increment("ports_rejected_before_path_search")
+            rejections.append(
+                {
+                    "port_id": port["port_id"],
+                    "source_vertex": port["source_vertex"],
+                    "reason": "no_semantic_target",
+                    "port_prescore": prescore,
+                }
+            )
+            continue
+        if (
+            bool(port.get("shared_initial_mesh_edge"))
+            and prescore < config.port_prescore_threshold
+        ):
+            counters.increment("ports_rejected_before_path_search")
+            rejections.append(
+                {
+                    "port_id": port["port_id"],
+                    "source_vertex": port["source_vertex"],
+                    "reason": "low_confidence_duplicate_direction",
+                    "port_prescore": prescore,
+                    "topology_required": True,
+                }
+            )
+            continue
+        target_key = tuple(sorted(targets))
+        heuristic = heuristic_cache.setdefault(
+            target_key, _TargetHeuristic(topology, targets)
+        )
         penalty_traces: list[_Trace] = []
         per_penalty_failures: list[dict[str, Any]] = []
-        for penalty in config.alignment_penalties:
-            trace = _lifted_dijkstra(
-                topology, normalized, port, patch_ids, targets, geometry_edges,
-                float(penalty), config)
+
+        def run_penalty(index: int) -> _Trace | None:
+            penalty = float(config.alignment_penalties[index])
+            counter_name = (
+                "nominal_trace_count",
+                "second_trace_count",
+                "third_trace_count",
+            )[index]
+            counters.increment(counter_name)
+            kwargs = {
+                "transition_cache": transition_cache,
+                "heuristic": heuristic,
+                "counters": counters,
+                "normalized_cost_bound": config.initial_max_normalized_path_cost,
+            }
+            try:
+                trace = _lifted_dijkstra(
+                    topology,
+                    normalized,
+                    port,
+                    patch_ids,
+                    targets,
+                    geometry_edges,
+                    penalty,
+                    config,
+                    **kwargs,
+                )
+            except TypeError as exc:
+                # Preserve compatibility with research fixtures that inject an
+                # eight-argument tracer callable.
+                if "unexpected keyword" not in str(exc):
+                    raise
+                trace = _lifted_dijkstra(
+                    topology, normalized, port, patch_ids, targets,
+                    geometry_edges, penalty, config
+                )
             if trace is None:
-                per_penalty_failures.append({"alignment_penalty": penalty, "reason": "no_target_path"})
-                continue
+                # Progressive physical widening is reserved for high-value
+                # unresolved ports; it is not a huge fixed-hop fallback.
+                if prescore >= 0.55 and config.trace_engine == "astar":
+                    counters.increment(counter_name)
+                    trace = _lifted_dijkstra(
+                        topology,
+                        normalized,
+                        port,
+                        patch_ids,
+                        targets,
+                        geometry_edges,
+                        penalty,
+                        config,
+                        transition_cache=transition_cache,
+                        heuristic=heuristic,
+                        counters=counters,
+                        normalized_cost_bound=(
+                            config.initial_max_normalized_path_cost
+                            * config.progressive_widening_factor
+                        ),
+                    )
+            if trace is None:
+                per_penalty_failures.append(
+                    {"alignment_penalty": penalty, "reason": "no_target_path"}
+                )
+                return None
             valid, reason = _valid_trace(topology, trace, geometry_edges, config)
             if not valid:
-                per_penalty_failures.append({"alignment_penalty": penalty, "reason": reason})
-                continue
-            penalty_traces.append(trace)
+                per_penalty_failures.append(
+                    {"alignment_penalty": penalty, "reason": reason}
+                )
+                return None
+            return trace
+
+        nominal = run_penalty(0)
+        if nominal is None:
+            counters.increment("early_rejected_port_count")
+            rejections.append(
+                {
+                    "port_id": port["port_id"],
+                    "source_vertex": port["source_vertex"],
+                    "reason": "nominal_trace_failed",
+                    "port_prescore": prescore,
+                    "penalty_failures": per_penalty_failures,
+                }
+            )
+            continue
+        if float(np.mean(nominal.alignment_errors)) > config.nominal_quality_max_alignment_error:
+            counters.increment("early_rejected_port_count")
+            rejections.append(
+                {
+                    "port_id": port["port_id"],
+                    "source_vertex": port["source_vertex"],
+                    "reason": "nominal_trace_low_quality",
+                    "port_prescore": prescore,
+                }
+            )
+            continue
+        penalty_traces.append(nominal)
+        second = run_penalty(1)
+        if second is not None:
+            penalty_traces.append(second)
+        needs_third = (
+            config.min_endpoint_agreement == 3
+            or second is None
+            or _endpoint_key(nominal) != _endpoint_key(second)
+            or _edge_jaccard(nominal, second) < config.min_edge_overlap + 0.10
+        )
+        if needs_third:
+            third = run_penalty(2)
+            if third is not None:
+                penalty_traces.append(third)
         representative, persistence_evidence = _persistent_trace(penalty_traces, config)
+        if not needs_third:
+            persistence_evidence["third_trace_skipped_reason"] = (
+                "first_two_penalties_agree_with_clear_overlap_margin"
+            )
+            persistence_evidence.setdefault("penalty_traces", []).append(
+                {
+                    "alignment_penalty": float(config.alignment_penalties[2]),
+                    "status": "skipped",
+                    "reason": persistence_evidence["third_trace_skipped_reason"],
+                }
+            )
         if representative is None:
             rejections.append({
                 "port_id": port["port_id"], "source_vertex": port["source_vertex"],
@@ -1241,8 +1803,23 @@ def complete_field_graph(
             rejections.append({"port_id": port["port_id"], "source_vertex": port["source_vertex"],
                                "reason": "duplicate_atomic_arc"})
             continue
-        signatures.add(signature)
         length = float(sum(np.linalg.norm(topology.vertices[b] - topology.vertices[a]) for a, b in edges))
+        if duplicate_buckets.is_duplicate(
+            endpoint=_endpoint_key(representative),
+            region=int(port["patch"]),
+            edges=edges,
+            length=length,
+            points=topology.vertices[list(representative.vertices)],
+        ):
+            rejections.append(
+                {
+                    "port_id": port["port_id"],
+                    "source_vertex": port["source_vertex"],
+                    "reason": "near_duplicate_bucket_match",
+                }
+            )
+            continue
+        signatures.add(signature)
         mean_alignment_error = float(np.mean(representative.alignment_errors))
         persistence = float(persistence_evidence["persistence"])
         alignment_confidence = max(0.0, min(1.0, 1.0 - mean_alignment_error / 2.0))
@@ -1285,6 +1862,9 @@ def complete_field_graph(
             field_edge_owner[edge] = arc_id
         for vertex in candidate_vertices:
             field_vertex_owners[vertex].add(arc_id)
+    duplicate_buckets.finalize()
+    counters.set("field_candidate_arc_count", len(accepted))
+    tracing_elapsed = time.perf_counter() - tracing_started
     mesh_metadata = dict(graph_mesh) if isinstance(graph_mesh, Mapping) else {}
     mesh_metadata.update(_mesh_metadata(mesh, topology))
     audit_dict = audit.to_dict()
@@ -1296,6 +1876,14 @@ def complete_field_graph(
     tracing = {
         "config": _config_dict(config), "port_count": len(all_ports),
         "accepted_arc_count": len(accepted), "rejected_port_count": len(rejections),
+        "semantic_target_count": len(singular_vertices | geometry_vertices),
+        "transition_cache": {
+            "incident_edge_faces": len(transition_cache.incident_edge_faces_cache),
+            "vertex_face_transport": len(transition_cache.vertex_face_transport_cache),
+            "lifted_transitions": len(transition_cache.lifted_transition_cache),
+            "region_state_graph": dict(transition_cache.region_state_graph_cache),
+        },
+        "operation_counters": counters.to_dict(),
         "ports": all_ports, "rejections": rejections,
         "field_arc_intersection_policy": {
             "shared_mesh_edges": "forbidden",
@@ -1305,15 +1893,30 @@ def complete_field_graph(
         },
         "residue_2_policy": "audit and terminate traces at the vertex; never fabricate ports/arcs",
     }
+    geometry_diagnostics = graph.get("diagnostics")
+    geometry_runtime = (
+        geometry_diagnostics.get("runtime", {})
+        if isinstance(geometry_diagnostics, Mapping)
+        else graph.get("runtime", {})
+    )
+    runtime = dict(geometry_runtime) if isinstance(geometry_runtime, Mapping) else {}
+    runtime.update({
+        "field_audit_elapsed_seconds": audit_elapsed,
+        "field_tracing_elapsed_seconds": tracing_elapsed,
+        "field_completion_total_elapsed_seconds": time.perf_counter() - field_started,
+    })
     field_document = {
         "schema_version": "trimesh2quad.field_arcs.v1", "index_base": 0,
         "mesh": mesh_metadata,
         "conventions": {"indices": "zero-based", "edges": "canonical (min(u,v),max(u,v))", "arcs": "atomic ordered real-mesh-edge chains"},
         "field_validation": dict(normalized.validation), "singularity_audit": audit_dict,
-        "tracing": tracing, "arcs": accepted,
+        "tracing": tracing, "arcs": accepted, "runtime": runtime,
     }
     combined_arcs = [dict(arc) for arc in geometry_arcs] + accepted
     candidate_edges = sorted(geometry_edges | {edge for arc in accepted for edge in map(tuple, arc["mesh_edges"])})
+    counters.set("pre_miq_arc_count", len(combined_arcs))
+    counters.set("pre_miq_edge_count", len(candidate_edges))
+    tracing["operation_counters"] = counters.to_dict()
     complete_document = {
         "schema_version": "trimesh2quad.complete_structural_graph.v1",
         "index_base": 0, "mesh": mesh_metadata,
@@ -1322,8 +1925,19 @@ def complete_field_graph(
         "field_completion": tracing, "geometry_arc_count": len(geometry_arcs),
         "field_arc_count": len(accepted), "arcs": combined_arcs,
         "candidate_edges": [list(edge) for edge in candidate_edges],
+        "diagnostics": {
+            "runtime": runtime,
+            "operation_counters": counters.to_dict(),
+            "candidate_to_selected_ratio": None,
+        },
     }
-    return {"field_arcs": field_document, "complete_graph": complete_document}
+    result = {"field_arcs": field_document, "complete_graph": complete_document}
+    if persistent is not None:
+        persistent.put("field_completion", complete_cache_key, result)
+        report = persistent.report()
+        field_document["cache"] = report
+        complete_document["cache"] = report
+    return result
 
 
 def _json_default(value: Any) -> Any:
@@ -1442,17 +2056,19 @@ def write_field_outputs(mesh: Any, result: Mapping[str, Any], output_dir: str | 
         for path in (field_path, complete_path, edges_path, obj_path):
             if not path.is_file() or path.stat().st_size == 0:
                 raise FieldCompletionError(f"failed to produce required artifact {path.name}")
-        descriptor = os.open(temporary, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        if os.name != "nt":
+            descriptor = os.open(temporary, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         _rename_directory_no_replace(temporary, destination)
-        parent_descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(parent_descriptor)
-        finally:
-            os.close(parent_descriptor)
+        if os.name != "nt":
+            parent_descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(parent_descriptor)
+            finally:
+                os.close(parent_descriptor)
 
     except Exception:
         if temporary.exists():

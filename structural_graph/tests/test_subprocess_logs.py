@@ -61,12 +61,41 @@ def test_miq_timeout_preserves_partial_byte_logs(tetra_mesh, tmp_path, monkeypat
         "${FIELD_ADAPTER_DIR}/PD1.txt", "${FIELD_ADAPTER_DIR}/PD2.txt",
         "${MIQ_ATTEMPT_DIR}/miq",
     ]
+    assert len(evaluation.run_record["executed_argv"]) == 6
     assert evaluation.run_record["executed_argv"][2] == str(pd1.resolve())
     assert evaluation.run_record["input_artifacts"]["pd1"]["sha256"]
     assert (output / "stdout.log").read_text(encoding="utf-8") == "partial-stdout-\ufffd"
     stderr = (output / "stderr.log").read_text(encoding="utf-8")
     assert stderr.startswith("partial-stderr-\ufffd")
     assert "TIMEOUT after 1s" in stderr
+
+
+def test_miq_optional_edges_are_the_only_optional_argument(
+    tetra_mesh, tmp_path, monkeypatch
+):
+    pd1 = tmp_path / "PD1-edges.txt"
+    pd2 = tmp_path / "PD2-edges.txt"
+    write_pd_files(tetra_mesh, _field(tetra_mesh), pd1, pd2)
+    executable = _runnable(tmp_path / "miq-edges")
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.selection.subprocess.run", _raise_timeout
+    )
+
+    output = tmp_path / "miq-edges-timeout"
+    evaluation = run_miq_only(
+        tetra_mesh,
+        pd1,
+        pd2,
+        output,
+        MIQConfig(executable=executable, gsize=30, timeout_seconds=1),
+        edges=[tetra_mesh.edges[0]],
+    )
+
+    argv = evaluation.run_record["executed_argv"]
+    assert len(argv) == 7
+    assert argv[5] == "30"
+    assert argv[6].endswith("hard_edges.txt")
+    assert (output / "hard_edges.txt").read_text(encoding="utf-8").strip()
 
 
 def test_qex_timeout_preserves_partial_byte_logs(tetra_mesh, tmp_path, monkeypatch):

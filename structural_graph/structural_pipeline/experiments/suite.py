@@ -304,8 +304,7 @@ def validate_suite_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     )
 
     miq = MIQConfig(
-        executable=paths["miq_executable"], gsize=16, mode=3,
-        feature_angle_deg=41.0, miq_iter=0, direct_round=0,
+        executable=paths["miq_executable"], gsize=16,
         near_zero_threshold=near, timeout_seconds=timeout,
     )
     qex = QExConfig(
@@ -893,8 +892,7 @@ def run_paired_backend_suite(
                 "test_mesh_ids": list(TEST_MESH_IDS),
                 "alignment_penalties": list(ALIGNMENT_PENALTIES),
                 "miq": {
-                    "mode": 3, "gsize": 16, "feature_angle_deg": 41.0,
-                    "miq_iter": 0, "direct_round": 0,
+                    "gsize": 16,
                     "near_zero_threshold": spec["near_zero_threshold"],
                 },
                 "qex": {"planarize": 0},

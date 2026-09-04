@@ -2,7 +2,7 @@
 
 本仓库将当前研究流程的三个代码模块放在同一个版本中：NeurCross 生成面四向场，Structural Graph 从几何与方向场构造结构约束，Backend 使用 MIQ/QEx 生成并评价四边形网格。
 
-> 当前状态：研究代码。无图 `mode=2` 后端已经可以作为稳定基线使用；自动 Structural Graph 仍存在过分片和硬约束过密问题，不能把命令返回成功等同于得到有效网格。详见 [Structural Graph 已知问题](docs/STRUCTURAL_GRAPH_KNOWN_ISSUES.md)。
+> 当前状态：研究代码。后端已经统一为“方向场 + 可选结构边”接口；不提供结构边时只使用方向场。自动 Structural Graph 仍需经过选择后才能作为 hard features，且不能把命令返回成功等同于得到有效网格。详见 [Structural Graph 已知问题](docs/STRUCTURAL_GRAPH_KNOWN_ISSUES.md)。
 
 ## 仓库结构
 
@@ -29,10 +29,10 @@ triangle OBJ
   -> singularity audit + field separatrix tracing
   -> complete structural graph
   -> optional whole-arc selection
-  -> mode3 MIQ hard features -> QEx -> quad OBJ
+  -> backend with selected hard features -> QEx -> quad OBJ
 
 triangle OBJ + F x 6 cross field
-  -> mode2 MIQ -> QEx -> quad OBJ              # 无图基线
+  -> backend without structural edges -> QEx -> quad OBJ
 ```
 
 ## 模块职责和接口
@@ -41,7 +41,7 @@ triangle OBJ + F x 6 cross field
 |---|---|---|---|
 | `neurcross` | triangle OBJ、可选 geometry initialization | 每面 `alpha beta`，即 `F x 6` cross field | 支持 geometry angle initialization、自动收敛停止和研究检查点 |
 | `structural_graph` | triangle OBJ、cross field | versioned graph JSON、0-based 网格边对、PD1/PD2 | graph edge 必须是输入三角网格的真实边 |
-| `backend` | triangle OBJ、PD1、PD2、可选结构边 | `quad.obj`、MIQ/QEx 日志、3D 评价 JSON | `mode=2` 无图；`mode=3` 将结构边作为 hard features |
+| `backend` | triangle OBJ、PD1、PD2、`gsize`、可选结构边 | `quad.obj`、MIQ/QEx 日志、3D 评价 JSON | 无结构边时只用方向场；有结构边时自动加入 hard features |
 
 关键文件契约：
 
@@ -121,35 +121,34 @@ python -m structural_pipeline adapt-field \
 
 `complete_candidate_edges.txt` 是 geometry edges 与通过稳定性检查的 field arcs 的并集。生产实验不应默认跳过 whole-arc selection。
 
-### 4A. 无图 mode2 基线
+### 4. 运行统一后端
+
+不提供结构边时，后端仅使用方向场：
 
 ```bash
 cd backend
-bash scripts/run_miq_qex_backend.sh \
-  /path/to/input.obj \
-  /path/to/PD1.txt \
-  /path/to/PD2.txt \
-  /path/to/run/mode2 \
-  <model-adaptive-gsize> 2 41 0 0 0 0.02 50
+bash scripts/run_backend.sh \
+  --mesh /path/to/input.obj \
+  --pd1 /path/to/PD1.txt \
+  --pd2 /path/to/PD2.txt \
+  --out /path/to/run/field_only \
+  --gsize <model-adaptive-gsize>
 ```
 
-`gsize` 必须按模型尺度和复杂度自适应选择，不能对所有模型使用同一个固定值。
-
-### 4B. Structural Graph mode3
+需要结构约束时，仅增加可选的 `--edges`：
 
 ```bash
 cd backend
-bash scripts/run_structural_graph_backend.sh \
+bash scripts/run_backend.sh \
   --mesh /path/to/input.obj \
   --pd1 /path/to/PD1.txt \
   --pd2 /path/to/PD2.txt \
   --edges /path/to/selected_candidate_edges.txt \
-  --out /path/to/run/mode3 \
-  --gsize <model-adaptive-gsize> \
-  --mode 3 --feature-angle 41 --miq-iter 0
+  --out /path/to/run/with_structure \
+  --gsize <model-adaptive-gsize>
 ```
 
-mode3 会把每条结构边展开成相邻面上的 hard feature。结构边数量和拓扑因此会直接决定 MIQ 是否过约束。
+`gsize` 必须按模型尺度和复杂度自适应选择，不能对所有模型使用同一个固定值。后端只在收到非空结构边文件时展开 hard features，不再自动检测尖锐边，也没有模式参数。结构边数量和拓扑会直接决定 MIQ 是否过约束。
 
 ## 结果验收
 

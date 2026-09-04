@@ -1,113 +1,72 @@
-# Trimesh2Quad 3D Backend
+# TriMesh2Quad 3D Backend
 
-独立维护的 3D 方向场 → 全四边形网格后端，与 2D pipeline 分离，
-避免和 `trimesh2quad_clean` 的 2D 边界拟合流程混淆。
-
-输入：三角网格 + 每面方向场 `PD1.txt` / `PD2.txt`
-
-输出：全四边形网格 `quad.obj`
-
-## 目录结构
+后端只有一个运行入口：三角网格和每面方向场是必需输入，结构边是可选输入。未提供结构边时 MIQ 只使用方向场；提供非空结构边时，这些边才会被展开为 face-local hard features。
 
 ```text
-trimesh2quad_3d_backend/
-├── README.md
-├── docs/
-│   └── 3d_backend_handover.md       # 交接文档与实验记录
+triangle OBJ + PD1/PD2 + model-adaptive gsize + optional structural edges
+  -> MIQ -> QEx -> 3D evaluation
+```
+
+## 目录
+
+```text
+backend/
 ├── scripts/
-│   ├── build_miq_qex_backend.sh     # 编译 MIQ/QEx 后端
-│   └── run_miq_qex_backend.sh       # 方向场 -> quad 一键运行
-│   ├── run_structural_graph_backend.sh  # Structural Graph -> quad 一键运行
-│   └── validate_and_export_structural_graph.py  # 结构图验证与导出
+│   ├── run_backend.sh                         # 唯一运行入口
+│   ├── build_miq_qex_backend.sh               # 编译原生程序
+│   └── validate_and_export_structural_graph.py
 ├── src/
-│   ├── backend/full_miq/            # C++ 源码 + 预编译二进制
-│   └── eval/evaluate_3d.py          # 3D 质量评估
-└── third_party/
-    └── README.md                    # libigl/libQEx/CoMISo 依赖说明
+│   ├── backend/full_miq/                      # MIQ/QEx 源码与二进制
+│   └── eval/evaluate_3d.py
+└── third_party/README.md
 ```
 
-## 快速使用
+## 运行
 
-预编译二进制已包含在本目录中，可以直接运行：
+仅使用方向场：
 
 ```bash
-bash scripts/run_miq_qex_backend.sh \
-    /path/to/input.obj \
-    /path/to/PD1.txt \
-    /path/to/PD2.txt \
-    /tmp/quad_out 16
+bash scripts/run_backend.sh \
+  --mesh /path/to/input.obj \
+  --pd1 /path/to/PD1.txt \
+  --pd2 /path/to/PD2.txt \
+  --out /path/to/output \
+  --gsize <model-adaptive-gsize>
 ```
 
-脚本默认配置为 feature-aware：
-
-```text
-mode=3 feature_angle_deg=41 miq_iter=0 planarize=0
-```
-
-无图基线必须显式传入 `mode=2`。`gsize` 需要按模型自适应选择，不能把示例中的 `16` 当作统一参数。
-
-手动指定完整参数：
+额外使用结构线只需增加 `--edges`：
 
 ```bash
-bash scripts/run_miq_qex_backend.sh \
-    /path/to/input.obj PD1.txt PD2.txt /tmp/quad_out 16 \
-    3 41 0 0 0 0.02 50
+bash scripts/run_backend.sh \
+  --mesh /path/to/input.obj \
+  --pd1 /path/to/PD1.txt \
+  --pd2 /path/to/PD2.txt \
+  --edges /path/to/selected_structural_edges.txt \
+  --out /path/to/output \
+  --gsize <model-adaptive-gsize>
 ```
 
-## 3D 质量评估
+`gsize` 保持显式必填，以便上游按模型尺度和复杂度自适应选择，禁止把单个示例值固定到所有模型。结构边文件每行是一个 0-based 无向顶点对 `u v`，必须是输入三角网格中的真实边且不能重复。空结构边文件与未提供结构边具有相同计算语义。
+
+入口会依次执行结构边验证（如果提供）、MIQ、QEx 和 3D 评价。输出目录必须不存在，以防覆盖既有实验。
+
+## 直接调用 MIQ
 
 ```bash
-python3 src/eval/evaluate_3d.py \
-    /path/to/input.obj /tmp/quad_out/quad.obj /tmp/quad_out/eval3d.json \
-    --feature-angle 30
+run_miq_from_field_full input.obj PD1.txt PD2.txt output_prefix gsize [structural_edges.txt]
 ```
 
-报告包含 3D 平面度、3D scaled Jacobian、特征边对齐、拓扑和表面偏差。
+该协议没有模式参数。可选文件中没有有效边时只运行方向场路径；有结构边时自动启用 hard features。后端不再自行检测尖锐边。
 
-## 从源码重新编译
-
-需要本机存在 libigl、libQEx、CoMISo，并设置：
+## 构建
 
 ```bash
 export MIQ_BACKEND_ROOT=/path/to/backend_validation_linux
 bash scripts/build_miq_qex_backend.sh
 ```
 
-详细说明见 `docs/3d_backend_handover.md` 和 `third_party/README.md`。
-
-## Structural Graph 接入
-
-本版本支持把上游 Structural Graph 编译后的边文件接入 MIQ hard features：
-
-```bash
-bash scripts/run_structural_graph_backend.sh \
-    --mesh /path/to/model4_tri.obj \
-    --pd1 /path/to/PD1.txt \
-    --pd2 /path/to/PD2.txt \
-    --edges /path/to/combined_feature_edges.txt \
-    --out /tmp/structural_out \
-    --gsize 16 --mode 3 --feature-angle 41 --miq-iter 0
-```
-
-执行流程：
-
-```text
-structural edges -> Python 验证 -> resolved edge file
--> MIQ 外部边 hard features -> QEx -> evaluate_3d.py
-```
-
-外部边文件格式为 0-based 无向顶点对：
-
-```text
-u v
-```
-
-后端会严格验证顶点编号、真实网格边、重复边，并将每条结构边展开为
-incident face 的 `(face_id, local_edge_id)` hard feature。当前 vendored MIQ
-的 `hardFeatures` 数据契约是 face-id/local-edge-id，不是直接 vertex-pair。
-
-没有传入外部边文件时，后端保持原有 `igl::sharp_edges` 自动检测行为。
+依赖说明见 [third_party/README.md](third_party/README.md)。
 
 ## 成功判定
 
-MIQ/QEx 返回码为 0 只代表进程结束。必须继续检查 `quad.obj` 的顶点/面数量、纯 quad 和流形拓扑、UV 退化、3D scaled Jacobian、表面偏差及 feature alignment。极小 OBJ 或十几个 quad 的输出应视为失败，而不是通过增大 `gsize` 后的恢复成功。
+MIQ/QEx 返回码为 0 只代表进程结束。仍需检查 `quad.obj` 的规模、纯 quad 和流形拓扑、UV 退化、scaled Jacobian、表面偏差以及提供结构线时的 feature alignment。极小输出或十几个 quad 不视为成功。

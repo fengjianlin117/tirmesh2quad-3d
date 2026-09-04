@@ -26,18 +26,24 @@ from .evaluation.uv import NEAR_ZERO_CANDIDATES
 from .experiments.runner import run_experiment_matrix
 from .workflows.backend import QExConfig, evaluate_backend
 from .workflows.selection import MIQConfig, run_selection
+from .workflows.final_validation import validate_final_graph
 
 
 def _miq_config(args: argparse.Namespace) -> MIQConfig:
     return MIQConfig(
         executable=Path(args.miq_executable),
-        gsize=16,
-        mode=3,
-        feature_angle_deg=41.0,
-        miq_iter=0,
-        direct_round=0,
+        gsize=int(args.gsize),
         near_zero_threshold=float(args.near_zero_threshold),
         timeout_seconds=int(args.backend_timeout),
+        soft_miq_call_budget=int(getattr(args, "soft_miq_call_budget", 15)),
+        hard_miq_call_warning=int(getattr(args, "hard_miq_call_warning", 20)),
+        max_pair_trials=int(getattr(args, "max_pair_trials", 4)),
+        max_batch_split_depth=int(getattr(args, "max_batch_split_depth", 6)),
+        persistent_cache_dir=(
+            None
+            if getattr(args, "cache_dir", None) is None
+            else Path(args.cache_dir)
+        ),
     )
 
 
@@ -52,7 +58,13 @@ def command_geometry(args: argparse.Namespace) -> None:
     from .geometry.graph import extract_geometry_graph, write_geometry_outputs
 
     mesh = load_triangle_mesh(args.mesh)
-    graph = extract_geometry_graph(mesh, args.preset, compute_stability=True)
+    graph = extract_geometry_graph(
+        mesh,
+        args.preset,
+        compute_stability=True,
+        geometry_mode=args.geometry_mode,
+        cache_dir=args.cache_dir,
+    )
     graph = validate_structural_graph(graph, load_triangle_obj(args.mesh))
     write_geometry_outputs(mesh, graph, args.output)
 
@@ -112,6 +124,7 @@ def command_geometry_sweep(args: argparse.Namespace) -> None:
                 mesh,
                 config,
                 compute_stability=True,
+                geometry_mode="audit",
                 fit_cache=fit_cache,
                 segmentation_cache=segmentation_cache,
             )
@@ -177,7 +190,9 @@ def command_complete(args: argparse.Namespace) -> None:
         require_unique_global_edges=True,
     )
     config = TraceConfig(
-        alignment_penalties=tuple(float(x) for x in args.alignment_penalties)
+        alignment_penalties=tuple(float(x) for x in args.alignment_penalties),
+        trace_engine=args.trace_engine,
+        diagnostic_level=args.diagnostic_level,
     )
     result = complete_field_graph(
         mesh,
@@ -185,6 +200,7 @@ def command_complete(args: argparse.Namespace) -> None:
         geometry_graph,
         config=config,
         backend_singularities=args.backend_singularities,
+        cache_dir=args.cache_dir,
     )
     write_field_outputs(mesh, result, args.output)
 
@@ -199,6 +215,31 @@ def command_adapt_field(args: argparse.Namespace) -> None:
         manifest["mesh"] = mesh.audit()
         manifest["source_field"] = str(Path(args.field).resolve(strict=True))
         write_json(work / "adapter_manifest.json", manifest)
+
+
+def command_diagnose_graph(args: argparse.Namespace) -> None:
+    from .diagnostics.graph import analyze_structural_graph, write_diagnostics
+
+    mesh = load_triangle_obj(args.mesh)
+    graph = load_structural_graph(
+        args.graph, mesh, require_unique_global_edges=False
+    )
+    graph_diagnostics, arc_diagnostics = analyze_structural_graph(mesh, graph)
+    write_diagnostics(args.output, graph_diagnostics, arc_diagnostics)
+
+
+def command_sparsify(args: argparse.Namespace) -> None:
+    from .workflows.sparsify import (
+        sparsify_structural_graph,
+        write_sparsify_outputs,
+    )
+
+    mesh = load_triangle_obj(args.mesh)
+    graph = load_structural_graph(
+        args.graph, mesh, require_unique_global_edges=False
+    )
+    result = sparsify_structural_graph(mesh, graph)
+    write_sparsify_outputs(result, args.output)
 
 
 def command_select(args: argparse.Namespace) -> None:
@@ -249,6 +290,30 @@ def command_evaluate(args: argparse.Namespace) -> None:
         max_threshold=float(args.surface_max_threshold),
     )
     if not report["all_gates_passed"]:
+        raise SystemExit(4)
+
+
+def command_validate_final(args: argparse.Namespace) -> None:
+    mesh = load_triangle_obj(args.mesh)
+    graph = load_structural_graph(
+        args.graph, mesh, require_unique_global_edges=False
+    )
+    report = validate_final_graph(
+        mesh,
+        args.pd1,
+        args.pd2,
+        graph_edges(graph),
+        args.output,
+        _miq_config(args),
+        QExConfig(
+            executable=Path(args.qex_executable),
+            planarize=0,
+            timeout_seconds=int(args.backend_timeout),
+        ),
+        p95_threshold=float(args.surface_p95_threshold),
+        max_threshold=float(args.surface_max_threshold),
+    )
+    if not report["all_miq_gsizes_passed"]:
         raise SystemExit(4)
 
 
@@ -307,11 +372,22 @@ def _backend_options(parser: argparse.ArgumentParser, *, qex: bool) -> None:
         choices=NEAR_ZERO_CANDIDATES,
     )
     parser.add_argument("--backend-timeout", type=int, default=7200)
+    parser.add_argument("--soft-miq-call-budget", type=int, default=15)
+    parser.add_argument("--hard-miq-call-warning", type=int, default=20)
+    parser.add_argument("--max-pair-trials", type=int, default=4)
+    parser.add_argument("--max-batch-split-depth", type=int, default=6)
+    parser.add_argument("--cache-dir")
+    parser.add_argument(
+        "--gsize",
+        type=int,
+        required=True,
+        help="positive model-adaptive MIQ grid size",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m structural_pipeline")
-    parser.add_argument("--version", action="version", version="structural_pipeline 1.0.0")
+    parser.add_argument("--version", action="version", version="structural_pipeline 2.0.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     audit = commands.add_parser("audit", help="strictly audit a triangle OBJ")
@@ -323,6 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
     geometry.add_argument("--mesh", required=True)
     geometry.add_argument("--preset", required=True, choices=("strict", "balanced", "permissive"))
     geometry.add_argument("--output", required=True)
+    geometry.add_argument(
+        "--geometry-mode", choices=("fast", "audit"), default="fast"
+    )
+    geometry.add_argument("--cache-dir")
     geometry.set_defaults(function=command_geometry)
 
     geometry_sweep = commands.add_parser(
@@ -348,6 +428,13 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument(
         "--alignment-penalties", nargs=3, required=True, type=float
     )
+    complete.add_argument(
+        "--trace-engine", choices=("astar", "legacy"), default="astar"
+    )
+    complete.add_argument(
+        "--diagnostic-level", choices=("summary", "full"), default="summary"
+    )
+    complete.add_argument("--cache-dir")
     complete.add_argument("--output", required=True)
     complete.set_defaults(function=command_complete)
 
@@ -356,6 +443,24 @@ def build_parser() -> argparse.ArgumentParser:
     adapt.add_argument("--field", required=True)
     adapt.add_argument("--output", required=True)
     adapt.set_defaults(function=command_adapt_field)
+
+    diagnose = commands.add_parser(
+        "diagnose-graph",
+        help="write unified diagnostics for any structural graph schema",
+    )
+    diagnose.add_argument("--mesh", required=True)
+    diagnose.add_argument("--graph", required=True)
+    diagnose.add_argument("--output", required=True)
+    diagnose.set_defaults(function=command_diagnose_graph)
+
+    sparsify = commands.add_parser(
+        "sparsify",
+        help="prune unstable fragments and topology excess as whole arcs",
+    )
+    sparsify.add_argument("--mesh", required=True)
+    sparsify.add_argument("--graph", required=True)
+    sparsify.add_argument("--output", required=True)
+    sparsify.set_defaults(function=command_sparsify)
 
     select = commands.add_parser("select", help="select whole arcs by MIQ compatibility")
     select.add_argument("--mesh", required=True)
@@ -380,6 +485,20 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--output", required=True)
     _backend_options(evaluate, qex=True)
     evaluate.set_defaults(function=command_evaluate)
+
+    validate_final = commands.add_parser(
+        "validate-final",
+        help="validate the final graph at 0.8x/1.0x/1.25x gsize and run QEx once",
+    )
+    validate_final.add_argument("--mesh", required=True)
+    validate_final.add_argument("--pd1", required=True)
+    validate_final.add_argument("--pd2", required=True)
+    validate_final.add_argument("--graph", required=True)
+    validate_final.add_argument("--surface-p95-threshold", required=True, type=float)
+    validate_final.add_argument("--surface-max-threshold", required=True, type=float)
+    validate_final.add_argument("--output", required=True)
+    _backend_options(validate_final, qex=True)
+    validate_final.set_defaults(function=command_validate_final)
 
     matrix = commands.add_parser("run-matrix", help="run an immutable explicit-argv matrix")
     matrix.add_argument("--spec", required=True)

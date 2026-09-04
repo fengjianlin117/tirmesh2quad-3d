@@ -29,6 +29,7 @@ from structural_pipeline.workflows.selection import (
     run_selection,
     select_compatible_arcs,
 )
+from structural_pipeline.workflows.prefilter import prefilter_structural_arcs
 from structural_pipeline.evaluation.uv import compatibility_key
 
 from conftest import write_obj
@@ -235,6 +236,216 @@ def _evaluation(ids, diagnostics, path):
     )
 
 
+def _edge_arc(mesh, arc_id, edge, *, support=3, confidence=0.9):
+    edge = (int(edge[0]), int(edge[1]))
+    return {
+        "arc_id": arc_id,
+        "source": "geometry",
+        "vertices": list(edge),
+        "edges": [list(edge)],
+        "closed": False,
+        "length": float(np.linalg.norm(
+            mesh.vertices[edge[1]] - mesh.vertices[edge[0]]
+        )),
+        "confidence": confidence,
+        "incident_faces": list(mesh.edge_faces[edge]),
+        "patches": [0],
+        "fit_error": {
+            "rms_normalized": 0.0,
+            "normal_p95_deg": 0.0,
+            "bic": 0.0,
+        },
+        "evidence": {
+            "preset_support": {
+                "strict": support >= 1,
+                "balanced": support >= 2,
+                "permissive": support >= 3,
+            }
+        },
+    }
+
+
+def _graph_from_arcs(mesh, arcs):
+    return {
+        "schema_version": "trimesh2quad.complete_structural_graph.v1",
+        "index_base": 0,
+        "mesh": {
+            "sha256": mesh.sha256,
+            "vertex_count": mesh.vertex_count,
+            "face_count": mesh.face_count,
+            "edge_count": mesh.edge_count,
+            "face_order": "obj",
+        },
+        "face_patch_ids": [0] * mesh.face_count,
+        "patches": [{"patch_id": 0}],
+        "arcs": arcs,
+        "candidate_edges": [list(edge) for edge in sorted({
+            tuple(map(int, edge))
+            for arc in arcs
+            for edge in arc["edges"]
+        })],
+    }
+
+
+def test_prefilter_removes_triangulation_fragments_and_bounds_topology(tmp_path):
+    triangles = []
+    perimeter = set()
+    for first, second, third, fourth in CUBE_QUADS:
+        triangles.extend([
+            (first, second, third),
+            (first, third, fourth),
+        ])
+        perimeter.update({
+            tuple(sorted((first, second))),
+            tuple(sorted((second, third))),
+            tuple(sorted((third, fourth))),
+            tuple(sorted((fourth, first))),
+        })
+    mesh = load_triangle_obj(
+        write_obj(tmp_path / "cube_prefilter.obj", CUBE_VERTICES, triangles)
+    )
+    arcs = []
+    promoted_diagonal = min(set(mesh.edges) - perimeter)
+    for index, edge in enumerate(mesh.edges):
+        support = 3 if edge in perimeter else 1
+        if edge == promoted_diagonal:
+            support = 2
+        arcs.append(_edge_arc(
+            mesh, f"geo-{index}", edge, support=support,
+            confidence=support / 3.0,
+        ))
+    result = prefilter_structural_arcs(mesh, _graph_from_arcs(mesh, arcs))
+    output = result["output_topology"]
+    assert output["max_degree"] <= 3
+    assert output["cycle_rank"] <= result["budgets"]["cycle_rank"]
+    assert output["edge_count"] == len(perimeter)
+    assert "unstable_single_edge_geometry_fragment" in result["rejection_reason_counts"]
+    assert "vertex_degree_budget" in result["rejection_reason_counts"]
+
+
+def test_prefilter_rejects_isolated_triangle_component(tetra_mesh):
+    face_edges = [
+        tuple(sorted((tetra_mesh.faces[0][index], tetra_mesh.faces[0][(index + 1) % 3])))
+        for index in range(3)
+    ]
+    arcs = [
+        _edge_arc(tetra_mesh, f"triangle-{index}", edge, support=2)
+        for index, edge in enumerate(face_edges)
+    ]
+    result = prefilter_structural_arcs(
+        tetra_mesh, _graph_from_arcs(tetra_mesh, arcs)
+    )
+    assert result["kept_arc_ids"] == []
+    assert result["rejection_reason_counts"] == {
+        "isolated_triangle_component": 3
+    }
+
+
+def test_prefilter_rejects_isolated_two_edge_chain(tetra_mesh):
+    first = tuple(map(int, tetra_mesh.edges[0]))
+    second = next(
+        tuple(map(int, edge))
+        for edge in tetra_mesh.edges[1:]
+        if len(set(first) & set(map(int, edge))) == 1
+    )
+    arcs = [
+        _edge_arc(tetra_mesh, "short-0", first, support=2),
+        _edge_arc(tetra_mesh, "short-1", second, support=2),
+    ]
+    result = prefilter_structural_arcs(
+        tetra_mesh, _graph_from_arcs(tetra_mesh, arcs)
+    )
+    assert result["kept_arc_ids"] == []
+    assert result["rejection_reason_counts"] == {
+        "isolated_short_component": 2
+    }
+
+
+def test_batched_selection_uses_logarithmic_prefix_search(tetra_mesh, tmp_path):
+    # Reuse real edges while allowing arc overlap, as complete geometry/field
+    # graphs do.  IDs and confidence establish a deterministic weak-first order.
+    arcs = [
+        _edge_arc(
+            tetra_mesh,
+            f"geo-{index}",
+            tetra_mesh.edges[index % len(tetra_mesh.edges)],
+            confidence=(index + 1) / 10.0,
+        )
+        for index in range(8)
+    ]
+    graph = _graph_from_arcs(tetra_mesh, arcs)
+    reference = _evaluation(set(), _diag(0, []), tmp_path / "reference")
+    calls = []
+
+    def evaluate(ids):
+        calls.append(frozenset(ids))
+        damaged = max(0, len(ids) - 4)
+        return _evaluation(
+            ids,
+            _diag(damaged, list(range(damaged))),
+            tmp_path / f"trial-{len(calls)}",
+        )
+
+    result = select_compatible_arcs(
+        tetra_mesh, graph, reference, evaluate
+    )
+    assert result["success"]
+    assert len(result["kept_arc_ids"]) == 4
+    assert len(result["rejected"]) == 4
+    assert len(calls) <= 5
+
+
+def test_run_selection_rechecks_miq_after_postselection_fragment_cleanup(
+    tetra_mesh, tmp_path, monkeypatch
+):
+    arcs = [
+        _edge_arc(tetra_mesh, f"geo-{index}", edge, support=2)
+        for index, edge in enumerate(tetra_mesh.edges)
+    ]
+    graph = _graph_from_arcs(tetra_mesh, arcs)
+    short_ids = {arcs[0]["arc_id"], arcs[1]["arc_id"]}
+
+    def fake_select(mesh, graph, reference, evaluate, *, initial_arc_ids=None):
+        final = evaluate(set(short_ids))
+        return {
+            "success": True,
+            "failure": None,
+            "kept_arc_ids": sorted(short_ids),
+            "rejected": [],
+            "iterations": [],
+            "final_evaluation": final,
+        }
+
+    def fake_run_miq(
+        mesh, pd1_path, pd2_path, out_dir, config, *, edges,
+        selected_arc_ids=(),
+    ):
+        return _evaluation(set(selected_arc_ids), _diag(0, []), out_dir)
+
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.selection.select_compatible_arcs",
+        fake_select,
+    )
+    monkeypatch.setattr(
+        "structural_pipeline.workflows.selection.run_miq_only", fake_run_miq
+    )
+    output = tmp_path / "postselection-cleanup"
+    report = run_selection(
+        tetra_mesh, graph, tmp_path / "PD1", tmp_path / "PD2", output,
+        MIQConfig(executable=tmp_path / "miq"),
+    )
+    assert report["success"]
+    assert report["selected_arc_count"] == 0
+    assert report["miq_evaluation_call_count"] == 3
+    assert report["postselection_coherence"]["accepted"]
+    assert set(report["postselection_coherence"]["removed_arc_ids"]) == short_ids
+    selected = json.loads(
+        (output / "selected_structural_graph.json").read_text(encoding="utf-8")
+    )
+    assert selected["arcs"] == []
+    assert selected["candidate_edges"] == []
+
+
 def test_selection_removes_whole_low_confidence_field_arc(tetra_mesh, tmp_path, monkeypatch):
     edge_geo, edge_field = tetra_mesh.edges[:2]
     def arc(arc_id, source, edge, confidence):
@@ -410,6 +621,7 @@ def test_reference_miq_failure_publishes_evidence_and_cli_exits_three(
             "--output", str(output),
             "--miq-executable", str(executable),
             "--near-zero-threshold", "1e-5",
+            "--gsize", "16",
             "--backend-timeout", "2",
         ])
     assert stopped.value.code == 3
@@ -475,26 +687,19 @@ def test_all_worsening_loo_publishes_failure_without_consumable_selected_graph(
         output,
         MIQConfig(executable=executable),
     )
-    assert not report["success"]
-    assert "worsen compatibility" in report["failure"]
-    assert report["retained_arc_ids"] == ["geo-0"]
-    assert not report["selected_graph_published"]
-    assert not (output / "selected_structural_graph.json").exists()
-    assert not (output / "selected_hard_edges.txt").exists()
-    snapshot_path = output / "input_graph_snapshot.json"
-    assert load_structural_graph(snapshot_path, tetra_mesh)["arcs"]
+    # The mandatory-first algorithm reuses the valid no-feature reference for
+    # an empty baseline.  The harmful optional arc is rejected without
+    # fabricating a backward-LOO failure on an empty hard-edge file.
+    assert report["success"]
+    assert report["retained_arc_ids"] == []
+    assert report["selected_graph_published"]
+    selected_path = output / "selected_structural_graph.json"
+    assert load_structural_graph(selected_path, tetra_mesh)["arcs"] == []
+    assert (output / "selected_hard_edges.txt").exists()
     iterations = [
         json.loads(line)
         for line in (output / "compatibility_iterations.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
     ]
-    assert iterations[-1]["event"] == "failure"
-
-    forged = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    forged["schema_version"] = "trimesh2quad.selected_structural_graph.v1"
-    forged["selection"] = {"success": False}
-    with pytest.raises(ContractError, match="successful selection"):
-        validate_structural_graph(
-            forged, tetra_mesh, require_unique_global_edges=False
-        )
+    assert iterations[-1]["event"] == "final-primary-validation"

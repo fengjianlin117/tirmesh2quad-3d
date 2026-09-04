@@ -85,6 +85,7 @@ def empty_geometry(face_count):
         "patches": [{"patch_id": 0}],
         "arcs": [],
         "candidate_edges": [],
+        "diagnostics": {"runtime": {"primitive_fitting_call_count": 7}},
     }
 
 
@@ -184,6 +185,14 @@ class CompletionTests(unittest.TestCase):
     def test_lifted_traces_are_atomic_real_edges_and_persistent(self):
         _, topology, result = self.make_result()
         tracing = result["field_arcs"]["tracing"]
+        runtime = result["complete_graph"]["diagnostics"]["runtime"]
+        self.assertEqual(runtime["primitive_fitting_call_count"], 7)
+        self.assertGreaterEqual(runtime["field_audit_elapsed_seconds"], 0.0)
+        self.assertGreaterEqual(runtime["field_tracing_elapsed_seconds"], 0.0)
+        self.assertGreaterEqual(
+            runtime["field_completion_total_elapsed_seconds"],
+            runtime["field_audit_elapsed_seconds"],
+        )
         self.assertEqual(tracing["port_count"], 14)
         self.assertGreater(tracing["accepted_arc_count"], 0)
         # Residue-2 vertex 1 is a legal endpoint, but never launches a port.

@@ -395,11 +395,7 @@ def _frozen(dataset_sha="d" * 64):
     document["field_completion"] = {"alignment_penalties": [1.0, 4.0, 16.0]}
     document["backend"] = {
         "miq": {
-            "mode": 3,
             "gsize": 16,
-            "feature_angle_deg": 41.0,
-            "miq_iter": 0,
-            "direct_round": 0,
             "near_zero_threshold": 1e-5,
         },
         "qex": {"planarize": 0},
@@ -446,8 +442,7 @@ def test_suite_protocol_rejects_mesh_seed_step_and_grid_mismatch():
             "test_mesh_ids": list(TEST_MESH_IDS),
             "alignment_penalties": [1.0, 4.0, 16.0],
             "miq": {
-                "mode": 3, "gsize": 16, "feature_angle_deg": 41.0,
-                "miq_iter": 0, "direct_round": 0,
+                "gsize": 16,
                 "near_zero_threshold": 1e-5,
             },
             "qex": {"planarize": 0},
