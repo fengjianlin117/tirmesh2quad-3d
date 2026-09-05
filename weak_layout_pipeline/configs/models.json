@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "name": "model4",
+      "mesh": "/mnt/data2/trimesh2quad/data/model4_tri.obj",
+      "pd1": "/mnt/data2/trimesh2quad/research_runs/2026-09-04_structural_graph_v2_performance/after/pd/PD1.txt",
+      "pd2": "/mnt/data2/trimesh2quad/research_runs/2026-09-04_structural_graph_v2_performance/after/pd/PD2.txt",
+      "selected_graph": "/mnt/data2/trimesh2quad/research_runs/2026-09-04_structural_graph_v2_performance/final/selection/selected_structural_graph.json",
+      "baseline_quad": "/mnt/data2/trimesh2quad/research_runs/2026-09-04_structural_graph_v2_performance/final/final_validation/qex_primary/quad.obj",
+      "gsize": 38
+    }
+  ]
+}
