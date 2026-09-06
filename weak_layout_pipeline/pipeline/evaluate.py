@@ -246,9 +246,13 @@ def size_response_metrics(
 ) -> dict[str, object]:
     _, lengths, face_ids = _edge_samples(source, quad)
     ratios = lengths / size[face_ids]
-    correlation = spearmanr(
-        np.log(rho[face_ids]), -np.log(np.maximum(lengths, 1e-30))
-    ).statistic
+    log_density = np.log(rho[face_ids])
+    negative_log_length = -np.log(np.maximum(lengths, 1e-30))
+    correlation = (
+        spearmanr(log_density, negative_log_length).statistic
+        if np.ptp(log_density) > 1.0e-14 and np.ptp(negative_log_length) > 1.0e-14
+        else math.nan
+    )
     bins = np.asarray(np.quantile(rho[face_ids], [0, 1 / 3, 2 / 3, 1]), dtype=float)
     regions: list[dict[str, object]] = []
     for index in range(3):

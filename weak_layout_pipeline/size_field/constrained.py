@@ -267,6 +267,10 @@ def solve_constrained_size_field(
         mesh, selected, u, h0, None
     )
     del initial_matrix
+    best_u = u.copy()
+    best_capacity_residual = float(
+        _capacity_summary(initial_records)["mean_absolute_residual"]
+    )
     iteration_reports: list[dict[str, Any]] = []
     base_matrix = sparse.diags(areas, format="csr") + laplacian
     base_rhs = areas * u_geo
@@ -326,6 +330,13 @@ def solve_constrained_size_field(
             max_neighbor_ratio=max_neighbor_ratio,
         )
         _, _, _, after_records = _capacity_rows(mesh, selected, candidate, h0, targets)
+        after_residual = float(
+            _capacity_summary(after_records)["mean_absolute_residual"]
+        )
+        selected_as_best = after_residual < best_capacity_residual - 1.0e-15
+        if selected_as_best:
+            best_u = candidate.copy()
+            best_capacity_residual = after_residual
         iteration_reports.append(
             {
                 "iteration": iteration + 1,
@@ -333,10 +344,12 @@ def solve_constrained_size_field(
                 "capacity_after": _capacity_summary(after_records),
                 "corridor_conflict_pair_entries": sum(map(len, conflicts.values())),
                 "max_log_density_step": float(np.max(np.abs(candidate - u))),
+                "selected_as_best_feasible_capacity_iterate": selected_as_best,
             }
         )
         u = candidate
 
+    u = best_u
     rho = np.exp(u)
     size = h0 / rho
     _, _, _, final_records = _capacity_rows(mesh, selected, u, h0, targets)
@@ -351,6 +364,7 @@ def solve_constrained_size_field(
         "schema_version": "weak-layout.constrained-size-field.v2",
         "variable": "u=log(rho), h=h0*exp(-u)",
         "objective": "area base + dual smoothness + selected-arc integer capacity",
+        "output_iterate_policy": "minimum mean integer-capacity residual among all feasible projected iterates, including initialization",
         "geometry_base": geometry_base,
         "h0": h0,
         "config": {
