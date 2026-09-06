@@ -127,12 +127,47 @@ def distinct_arc_spacing(
                 labels.setdefault(arc_id, set()).add(face)
     if len(labels) < 2:
         return np.full(mesh.face_count, np.inf)
-    nearest: list[tuple[np.ndarray, str]] = [(multi_source_distance(graph, faces), arc_id) for arc_id, faces in sorted(labels.items())]
+
+    # Keep the two nearest distinct semantic labels at every face. A separate
+    # Dijkstra solve per arc is exact but scales as O(number_of_arcs * graph).
+    # This two-label propagation is also exact: once two labels reach a face no
+    # later than a third label, that third label cannot beat either one after
+    # following the same non-negative suffix path.
+    nearest: list[dict[str, float]] = [dict() for _ in range(mesh.face_count)]
+    queue: list[tuple[float, int, str]] = []
+    for arc_id, faces in sorted(labels.items()):
+        for face in sorted(faces):
+            heapq.heappush(queue, (0.0, int(face), arc_id))
+
+    while queue:
+        distance, face, arc_id = heapq.heappop(queue)
+        known = nearest[face]
+        previous = known.get(arc_id)
+        if previous is not None and distance >= previous:
+            continue
+        if previous is None and len(known) >= 2 and distance >= max(known.values()):
+            continue
+        known[arc_id] = distance
+        if len(known) > 2:
+            worst = max(known, key=known.get)
+            del known[worst]
+            if worst == arc_id:
+                continue
+        for neighbor, weight in graph[face]:
+            candidate = distance + float(weight)
+            neighbor_known = nearest[neighbor]
+            neighbor_previous = neighbor_known.get(arc_id)
+            if neighbor_previous is not None:
+                if candidate < neighbor_previous:
+                    heapq.heappush(queue, (candidate, int(neighbor), arc_id))
+            elif len(neighbor_known) < 2 or candidate < max(neighbor_known.values()):
+                heapq.heappush(queue, (candidate, int(neighbor), arc_id))
+
     spacing = np.full(mesh.face_count, np.inf)
     for face in range(mesh.face_count):
-        ordered = sorted((float(dist[face]), arc_id) for dist, arc_id in nearest)
-        if len(ordered) >= 2 and np.isfinite(ordered[1][0]):
-            spacing[face] = ordered[0][0] + ordered[1][0]
+        distances = sorted(nearest[face].values())
+        if len(distances) >= 2 and np.isfinite(distances[1]):
+            spacing[face] = distances[0] + distances[1]
     return spacing
 
 

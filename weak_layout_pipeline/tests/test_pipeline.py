@@ -11,10 +11,12 @@ import pytest
 
 from weak_layout_pipeline.direction_field.adapter import DirectionField, load_direction_field
 from weak_layout_pipeline.direction_field.compatibility import audit_graph_compatibility, fourfold_error
+from weak_layout_pipeline.pipeline.auto_gsize import AutoGSizePolicy, assess_candidate, coarse_gsize_candidates, estimate_seed_gsize, run_auto_gsize_search
+from weak_layout_pipeline.pipeline.cli import build_parser
 from weak_layout_pipeline.pipeline.fitting import Match, chain_is_continuous, should_rollback
 from weak_layout_pipeline.pipeline.mesh import Mesh, edge_topology, load_obj, triangle_geometry, unique_edges, write_obj
 from weak_layout_pipeline.pipeline.run import final_success
-from weak_layout_pipeline.size_field.adaptive import SizeFieldConfig, _weighted_face_graph, build_size_field, distinct_arc_spacing
+from weak_layout_pipeline.size_field.adaptive import SizeFieldConfig, _weighted_face_graph, build_size_field, distinct_arc_spacing, multi_source_distance
 from weak_layout_pipeline.structural_lines.roles import classify_roles
 
 
@@ -122,6 +124,20 @@ def test_distinct_arc_spacing(tetra):
     assert np.all(np.isinf(absent))
 
 
+def test_distinct_arc_spacing_matches_per_arc_dijkstra(tetra):
+    dual, _ = _weighted_face_graph(tetra)
+    arc_faces = {
+        "hard_feature": {0: {"a"}, 1: {"a", "b"}},
+        "soft_structure": {2: {"b"}},
+        "field_guide": {3: {"c"}},
+    }
+    optimized = distinct_arc_spacing(tetra, dual, arc_faces)
+    sources = {"a": {0, 1}, "b": {1, 2}, "c": {3}}
+    per_arc = [multi_source_distance(dual, faces) for faces in sources.values()]
+    expected = np.sort(np.vstack(per_arc), axis=0)[:2].sum(axis=0)
+    assert np.allclose(optimized, expected)
+
+
 def test_size_field_deterministic(tetra, field, graph):
     args = dict(mesh=tetra, field=field, roles=_roles(graph), mode="full", config=SizeFieldConfig(), h0=1)
     assert np.array_equal(build_size_field(**args)["rho"], build_size_field(**args)["rho"])
@@ -175,3 +191,56 @@ def test_final_success_requires_all_gates():
     assert final_success({"a": True, "b": True})
     assert not final_success({"a": True, "b": False})
     assert not final_success({})
+
+
+def test_auto_gsize_schedule_and_quality_gate():
+    policy = AutoGSizePolicy()
+    candidates = coarse_gsize_candidates(448, policy)
+    assert candidates == sorted(set(candidates))
+    assert candidates[0] >= policy.absolute_min
+    assert estimate_seed_gsize(448, policy) in candidates
+    evaluation = {
+        "miq": {"near_zero_uv_faces": 0, "orientation_flips": 0},
+        "quality": {"scaled_jacobian_p05": 0.8, "planarity_p95": 0.05},
+        "field_alignment": {"mean_degrees": 7.0},
+        "structure": {"hard_feature": {"sample_count": 10, "coverage_within_h0": 1.0}},
+    }
+    assert assess_candidate({"success": True, "evaluation": evaluation}, policy)["passed"]
+    evaluation["quality"]["planarity_p95"] = 0.5
+    assert not assess_candidate({"success": True, "evaluation": evaluation}, policy)["passed"]
+
+
+def test_auto_gsize_search_refines_first_passing_bracket(tmp_path):
+    def run_candidate(gsize, output):
+        passed = gsize >= 19
+        return {
+            "success": passed,
+            "evaluation": {
+                "miq": {"near_zero_uv_faces": 0, "orientation_flips": 0},
+                "topology": {"quad_count": gsize * gsize},
+                "quality": {"scaled_jacobian_p05": 0.8, "planarity_p95": 0.05},
+                "field_alignment": {"mean_degrees": 7.0},
+                "structure": {"hard_feature": {"sample_count": 0}},
+            },
+        }
+
+    report = run_auto_gsize_search(
+        face_count=702,
+        output_dir=tmp_path / "search",
+        run_candidate=run_candidate,
+    )
+    assert report["success"]
+    assert report["chosen"]["gsize"] == 19
+    assert [row["gsize"] for row in report["attempts"]] == [12, 16, 18, 19, 20]
+    assert (tmp_path / "search" / "auto_gsize.json").is_file()
+
+
+def test_generated_cli_defaults_to_current_pipeline():
+    args = build_parser().parse_args([
+        "--mesh", "mesh.obj", "--field", "field.txt", "--out", "run",
+        "--miq", "adaptive-miq", "--qex", "qex",
+    ])
+    assert args.graph is None and args.gsize is None
+    assert args.geometry_preset == "permissive"
+    assert args.size_mode == "full"
+    assert args.constraint_mode == "role-aware"

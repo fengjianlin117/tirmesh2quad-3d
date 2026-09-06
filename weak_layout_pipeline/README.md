@@ -1,20 +1,28 @@
 # Weak-Layout Adaptive Pipeline
 
-This directory is an independent research implementation. It does not import or
-modify `neurcross/`, `structural_graph/`, or `backend/`.
+This directory is an independent adaptive meshing implementation. Its current
+entry point imports the repository's Structural Graph generator but does not
+modify that module or the frozen legacy backend.
 
 ## Pipeline
 
 ```text
-triangle OBJ + NeurCross PD1/PD2 + selected_structural_graph.json
-  -> direction-field audit / optional local reconciliation
+triangle OBJ + raw NeurCross F x 6 field
+  -> current Structural Graph geometry extraction (permissive by default)
+  -> field-arc completion and whole-arc sparsification
+  -> strict field adapter / optional local reconciliation
   -> semantic arc roles
   -> area-budgeted scalar size field
-  -> role-aware adaptive MIQ
+  -> quality-gated automatic gsize search
+  -> role-aware adaptive MIQ (face_density.txt is a required backend input)
   -> frozen QEx
   -> conservative surface-constrained fitting with rollback
   -> strict evaluation gates
 ```
+
+The generated graph is evaluated by the complete density-aware backend. The
+legacy uniform-MIQ Structural Graph selector is not used as a prerequisite,
+because it cannot observe the adaptive size field.
 
 The default constraint policy sends only `hard_feature` edges to MIQ.
 `soft_structure` and `field_guide` affect size/field/fitting without becoming
@@ -32,7 +40,33 @@ bash weak_layout_pipeline/scripts/run_all.sh \
   research_runs/2026-09-05_weak_layout_adaptive_replay
 ```
 
-Run one model:
+## Current end-to-end entry point
+
+Run one model from its mesh and raw `F x 6` field. Do not pass an existing graph
+or a fixed gsize:
+
+```bash
+export PYTHONPATH="$PWD"
+.venv/bin/python -m weak_layout_pipeline.pipeline.cli \
+  --mesh data/model_tri_test.obj \
+  --field /path/to/final_cross_field.txt \
+  --geometry-preset permissive \
+  --miq weak_layout_pipeline/backend/run_weak_layout_miq \
+  --qex backend/src/backend/full_miq/run_qex_from_miq \
+  --out research_runs/my_generated_adaptive_run
+```
+
+The final mesh is published as `final/quad.obj`. The output also retains the
+fresh geometry/complete/sparse graphs, every gsize attempt, its per-face
+`size_field/face_density.txt`, exact backend argv, hashes, and quality gates.
+
+Optional `--field-mode local-reconcile` and `--fit` apply reconciliation and
+rollback-protected fitting to every evaluated candidate. A custom automatic
+search policy can be supplied with `--gsize-policy policy.json`.
+
+## Legacy fixed-input compatibility
+
+The old explicit mode remains available for reproducing earlier experiments:
 
 ```bash
 .venv/bin/python -m weak_layout_pipeline.pipeline.cli \
@@ -46,9 +80,9 @@ Run one model:
   --out /tmp/model4-weak-layout
 ```
 
-`--field-mode local-reconcile` enables the narrow-band fourfold complex solve;
-`--fit` enables fitting and automatic rollback. Output paths must not already
-exist, so experiments cannot silently overwrite evidence.
+This mode requires all of `--pd1`, `--pd2`, `--graph`, and `--gsize`. It is not
+the default current workflow. Output paths must not already exist, so
+experiments cannot silently overwrite evidence.
 
 ## Tests
 

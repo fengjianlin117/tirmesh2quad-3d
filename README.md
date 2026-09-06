@@ -2,7 +2,7 @@
 
 本仓库将当前研究流程的三个代码模块放在同一个版本中：NeurCross 生成面四向场，Structural Graph 从几何与方向场构造结构约束，Backend 使用 MIQ/QEx 生成并评价四边形网格。
 
-> 当前状态：研究代码。后端已经统一为“方向场 + 可选结构边”接口；不提供结构边时只使用方向场。自动 Structural Graph 仍需经过选择后才能作为 hard features，且不能把命令返回成功等同于得到有效网格。详见 [Structural Graph 已知问题](docs/STRUCTURAL_GRAPH_KNOWN_ISSUES.md)。
+> 当前状态：研究代码。`weak_layout_pipeline` 的最新入口已将当前 Structural Graph 生成、逐面自适应尺寸场、density-aware MIQ 和自动 gsize 搜索连成完整流程；旧的固定 graph/gsize 入口仅用于复现实验。命令返回成功仍不能替代最终质量门检查。
 
 ## 仓库结构
 
@@ -11,6 +11,7 @@
 ├── neurcross/          # 三角网格 -> 每面 F x 6 四向场
 ├── structural_graph/  # 几何图、Z4 初值、场线补图、筛选和评价
 ├── backend/           # MIQ/QEx C++ 后端、运行脚本和 3D 质量评价
+├── weak_layout_pipeline/ # 新图生成 + 尺寸场 + 自动 gsize + adaptive MIQ
 └── docs/              # 跨模块接口、复现信息和已知问题
 ```
 
@@ -34,8 +35,12 @@ triangle OBJ
   -> backend with selected hard features -> QEx -> quad OBJ
 
 triangle OBJ + F x 6 cross field
-  -> backend without structural edges -> QEx -> quad OBJ
+  -> fresh Structural Graph -> adaptive size field
+  -> automatic gsize search -> density-aware MIQ -> QEx -> quad OBJ
 ```
+
+当前一体化命令及输出契约见
+[`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)。
 
 ## 模块职责和接口
 
@@ -121,7 +126,10 @@ python -m structural_pipeline adapt-field \
   --output /path/to/run/pd
 ```
 
-`complete_candidate_edges.txt` 是 geometry edges 与通过稳定性检查的 field arcs 的并集。生产实验不应默认跳过 whole-arc selection。
+`complete_candidate_edges.txt` 是 geometry edges 与通过稳定性检查的 field arcs 的并集。
+旧 uniform 后端实验仍需先做 whole-arc selection；新的 adaptive 一体化入口先做
+whole-arc sparsification，再由实际读取尺寸场的 MIQ/QEx 和完整质量门联合验收，避免
+使用看不到 density 的旧 selector 提前否决候选图。
 
 ### 4. 运行统一后端
 

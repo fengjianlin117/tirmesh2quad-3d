@@ -488,3 +488,68 @@ uniform equivalence:
 
 因此，这一版适合作为新的独立研究分支和后续对照实验基础，但不应被描述为已经
 完成所有公平性和泛化验证的最终生产版本。
+
+## 14. 2026-09-06 一体化升级
+
+本节记录分支 `feature/weak-layout-adaptive-pipeline` 在初版实验之后的接口升级。
+初版主入口要求调用者提供现成 `selected_structural_graph.json` 和固定 `gsize`，
+因此没有把仓库中最新的 Structural Graph 生成模块和外层 gsize 优化连入默认流程。
+
+新入口只需要：
+
+```text
+triangle OBJ + raw F x 6 field + adaptive MIQ/QEx executables
+```
+
+内部顺序为：
+
+```text
+field adapter
+→ current geometry extraction（默认 permissive）
+→ field completion
+→ whole-arc sparsification
+→ role classification
+→ full per-face adaptive size field
+→ density-aware MIQ + QEx
+→ quality-gated automatic gsize search
+→ final/quad.obj
+```
+
+这里不再把旧式 uniform-MIQ graph selection 作为前置门槛。原因是该 selector 的
+后端接口不接收 `face_density.txt`，会在完整 adaptive backend 有机会测试之前拒绝
+候选图。生成后的稀疏图改由完整的尺寸场后端及最终 UV、拓扑、surface、quality、
+field 和 structure 门槛共同验收。旧固定输入方式仍保留，仅用于历史复现。
+
+### 14.1 model_tri_test 端到端烟雾测试
+
+测试没有传入已有 graph，也没有传入 gsize。结果：
+
+| 项目 | 结果 |
+|---|---:|
+| geometry preset | permissive |
+| 新生成 geometry arcs | 39 |
+| 新生成 field arcs | 0 |
+| sparsified arcs | 39 |
+| 自动 seed gsize | 34 |
+| 实际尝试 | 12, 16, 18, 19, 20 |
+| 自动选择 | 19 |
+| final quad count | 320 |
+| pure quad / closed / connected / manifold | 全部通过 |
+| scaled Jacobian P05 | 0.940258 |
+| planarity P95 | 0.000396 |
+
+所选 attempt 的 backend artifact manifest 明确记录了本次生成的
+`size_field/face_density.txt` 路径、SHA256 和文件大小，证明 density 实际作为 MIQ
+输入，而不是只在 Python 侧计算后丢弃。
+
+服务器验证目录：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_multimodel_regenerated/integration_branch_latest_model_tri_test_v2
+```
+
+最终网格：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_multimodel_regenerated/integration_branch_latest_model_tri_test_v2/final/quad.obj
+```
