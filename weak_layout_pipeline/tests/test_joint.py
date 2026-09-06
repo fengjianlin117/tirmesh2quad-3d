@@ -183,6 +183,25 @@ def test_final_graph_changes_the_constrained_size_field(tetra: Mesh):
     assert not np.allclose(empty["rho"], selected["rho"])
 
 
+def test_final_refinement_responds_when_selection_changes(tetra: Mesh):
+    row = _evidence_row(_arc("optional", (0, 1)), field_error=0.0)
+    initial = solve_constrained_size_field(
+        tetra, {"selected_arcs": [row]}, h0=0.7, config=JointConfig()
+    )
+    final = solve_constrained_size_field(
+        tetra,
+        {"selected_arcs": []},
+        h0=0.7,
+        config=JointConfig(),
+        initial_u=initial["u"],
+    )
+    assert not np.allclose(initial["rho"], final["rho"])
+    assert (
+        final["report"]["output_iterate_policy"]
+        == "fifth projected joint-objective iterate for graph-dependent final refinement"
+    )
+
+
 def test_insufficient_corridor_rejects_lower_utility_optional(tetra: Mesh):
     high = _evidence_row(_arc("high", (0, 1)), field_error=0.0)
     low = _evidence_row(_arc("low", (2, 3)), field_error=0.1, real_error=0.9)

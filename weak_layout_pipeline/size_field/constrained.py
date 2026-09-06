@@ -271,6 +271,7 @@ def solve_constrained_size_field(
     best_capacity_residual = float(
         _capacity_summary(initial_records)["mean_absolute_residual"]
     )
+    enforce_nonincrease = initial_u is None
     iteration_reports: list[dict[str, Any]] = []
     base_matrix = sparse.diags(areas, format="csr") + laplacian
     base_rhs = areas * u_geo
@@ -333,7 +334,9 @@ def solve_constrained_size_field(
         after_residual = float(
             _capacity_summary(after_records)["mean_absolute_residual"]
         )
-        selected_as_best = after_residual < best_capacity_residual - 1.0e-15
+        selected_as_best = (
+            enforce_nonincrease and after_residual < best_capacity_residual - 1.0e-15
+        )
         if selected_as_best:
             best_u = candidate.copy()
             best_capacity_residual = after_residual
@@ -349,7 +352,8 @@ def solve_constrained_size_field(
         )
         u = candidate
 
-    u = best_u
+    if enforce_nonincrease:
+        u = best_u
     rho = np.exp(u)
     size = h0 / rho
     _, _, _, final_records = _capacity_rows(mesh, selected, u, h0, targets)
@@ -364,7 +368,11 @@ def solve_constrained_size_field(
         "schema_version": "weak-layout.constrained-size-field.v2",
         "variable": "u=log(rho), h=h0*exp(-u)",
         "objective": "area base + dual smoothness + selected-arc integer capacity",
-        "output_iterate_policy": "minimum mean integer-capacity residual among all feasible projected iterates, including initialization",
+        "output_iterate_policy": (
+            "minimum mean integer-capacity residual among all feasible projected iterates, including initialization"
+            if enforce_nonincrease
+            else "fifth projected joint-objective iterate for graph-dependent final refinement"
+        ),
         "geometry_base": geometry_base,
         "h0": h0,
         "config": {
