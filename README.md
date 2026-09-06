@@ -1,188 +1,151 @@
 # TriMesh2Quad 3D
 
-本仓库将当前研究流程的三个代码模块放在同一个版本中：NeurCross 生成面四向场，Structural Graph 从几何与方向场构造结构约束，Backend 使用 MIQ/QEx 生成并评价四边形网格。
+TriMesh2Quad 3D 是一套从三角网格生成结构感知四边形网格的研究工程。项目不是
+单纯调用一次 MIQ，而是把四向场、结构图、局部尺寸场、参数化和最终质量检查连接
+成一条可审计的 pipeline。
 
-> 当前状态：研究代码。`weak_layout_pipeline` 的最新入口已将当前 Structural Graph 生成、逐面自适应尺寸场、density-aware MIQ 和自动 gsize 搜索连成完整流程；旧的固定 graph/gsize 入口仅用于复现实验。命令返回成功仍不能替代最终质量门检查。
-
-## 仓库结构
-
-```text
-.
-├── neurcross/          # 三角网格 -> 每面 F x 6 四向场
-├── structural_graph/  # 几何图、Z4 初值、场线补图、筛选和评价
-├── backend/           # MIQ/QEx C++ 后端、运行脚本和 3D 质量评价
-├── weak_layout_pipeline/ # 新图生成 + 尺寸场 + 自动 gsize + adaptive MIQ
-└── docs/              # 跨模块接口、复现信息和已知问题
-```
-
-三个模块的来源快照记录在 [VERSION_SNAPSHOT.md](docs/VERSION_SNAPSHOT.md)。数据集、训练日志、模型权重、编译目录和实验产物不进入 Git。
-
-Structural Graph 的当前完整算法、唯一生产路径和 2026-09-04 精简效果见 [STRUCTURAL_GRAPH_ALGORITHM.md](docs/STRUCTURAL_GRAPH_ALGORITHM.md)。
-
-下一阶段的开发入口和 model4 修复验收计划见 [HANDOVER.md](docs/HANDOVER.md)。
-
-## 完整数据流
+当前继续开发应使用：
 
 ```text
-triangle OBJ
-  -> geometry structural graph
-  -> geometry-driven Z4 cross-field initialization
-  -> NeurCross training
-  -> final F x 6 cross field
-  -> singularity audit + field separatrix tracing
-  -> complete structural graph
-  -> optional whole-arc selection
-  -> backend with selected hard features -> QEx -> quad OBJ
-
-triangle OBJ + F x 6 cross field
-  -> fresh Structural Graph -> adaptive size field
-  -> automatic gsize search -> density-aware MIQ -> QEx -> quad OBJ
+repository: https://github.com/fengjianlin117/tirmesh2quad-3d.git
+branch:     feature/weak-layout-adaptive-pipeline
+pipeline implementation: 4db07ce8d410fe01ea912289c5ebbbc842a00dcc
+checkout:   use the latest HEAD of the branch
 ```
 
-当前一体化命令及输出契约见
-[`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)。
+`main` 仍是稳定基线，不应在后续实验中直接修改。
 
-## 模块职责和接口
+## 项目背景
 
-| 模块 | 输入 | 输出 | 说明 |
-|---|---|---|---|
-| `neurcross` | triangle OBJ、可选 geometry initialization | 每面 `alpha beta`，即 `F x 6` cross field | 支持 geometry angle initialization、自动收敛停止和研究检查点 |
-| `structural_graph` | triangle OBJ、cross field | versioned graph JSON、0-based 网格边对、PD1/PD2 | graph edge 必须是输入三角网格的真实边 |
-| `backend` | triangle OBJ、PD1、PD2、`gsize`、可选结构边 | `quad.obj`、MIQ/QEx 日志、3D 评价 JSON | 无结构边时只用方向场；有结构边时自动加入 hard features |
+输入通常包含一个闭合 triangle OBJ 和与 OBJ 面顺序一致的 NeurCross `F x 6`
+四向场。每行的前后三个数分别表示两个正交切向方向。目标是输出纯四边形网格，
+同时尽量保持：
 
-关键文件契约：
+- 原三角网格表面；
+- 尖锐几何特征和语义结构线；
+- 四向场方向；
+- 合理且平滑变化的局部单元尺寸；
+- 闭合、连通、流形、无退化和良好的 scaled Jacobian/planarity。
 
-- NeurCross field：OBJ 面顺序下的 `F x 6` 浮点矩阵，每行是两个世界坐标方向。
-- `PD1.txt` / `PD2.txt`：每面一个三维方向。
-- structural edge file：每行 `u v`，0-based、无向、必须对应真实三角网格边。
-- graph JSON：保存 patch、ordered arc、confidence、奇点和追踪证据；后端实际消费的是导出的 edge file。
+旧版 weak-layout 入口要求外部提供已经筛选的 Structural Graph 和固定 `gsize`。
+当前 feature 分支已经改为从原始 field 重新生成结构图，并让实际读取尺寸场的后端
+自动搜索 gsize。旧入口只为历史复现保留。
 
-## 环境
-
-- Linux、NVIDIA GPU、CUDA
-- NeurCross 原始环境：Python 3.7、CUDA 11.7、PyTorch 1.13.1
-- Structural Graph：Python、NumPy、SciPy；测试使用 pytest
-- Backend：C++ 编译器、CMake、libigl、CoMISo、libQEx、OpenMesh
-
-第三方库不复制进本仓库，backend 的依赖位置和构建方式见 [backend/third_party/README.md](backend/third_party/README.md)。NeurCross 保留原项目许可证与引用信息。
-
-## 运行流程
-
-以下命令中的路径均需替换为实际绝对路径，并建议把所有输出写到源码仓库之外。
-
-### 1. 生成 geometry graph 和 NeurCross 初值
-
-```bash
-cd structural_graph
-python -m structural_pipeline geometry \
-  --mesh /path/to/input.obj \
-  --preset strict \
-  --output /path/to/run/geometry
-
-python -m structural_pipeline geo-init \
-  --mesh /path/to/input.obj \
-  --geometry-graph /path/to/run/geometry/geometry_structural_graph.json \
-  --connection-weight 100 \
-  --output /path/to/run/geometry_init
-```
-
-`strict` 是当前实验使用的预设，不代表所有模型的推荐参数。对表面噪声或三角剖分较碎的模型，应同时检查 `balanced` 和 `permissive`。
-
-### 2. 训练 NeurCross
-
-```bash
-cd neurcross/quad_mesh
-python train_quad_mesh.py \
-  --data_path /path/to/input.obj \
-  --logdir /path/to/run/training \
-  --angle_init geometry \
-  --geometry_init_file /path/to/run/geometry_init/geometry_init.json \
-  --auto_min_steps 1500 \
-  --auto_check_interval 250
-```
-
-正式 field 位于对应训练目录的：
+## 当前架构
 
 ```text
-convergence_stop/final_post_update_eval_cross_field.txt
+triangle OBJ + raw NeurCross F x 6 field
+  │
+  ├─ structural_graph/
+  │    permissive geometry extraction（默认）
+  │    → field-arc completion
+  │    → whole-arc sparsification
+  │
+  ├─ weak_layout_pipeline/
+  │    direction-field audit
+  │    → hard_feature / soft_structure / field_guide 分类
+  │    → full adaptive scalar size field
+  │    → quality-gated automatic gsize search
+  │
+  └─ adaptive backend
+       face_density.txt → density-aware MIQ
+       → QEx
+       → topology / UV / surface / quality / structure gates
+       → final/quad.obj
 ```
 
-更多训练参数见 `neurcross/quad_mesh/quad_mesh_args.py`。
+模块职责：
 
-### 3. 补全 Structural Graph 并转换方向场
+| 模块 | 作用 |
+|---|---|
+| `neurcross/` | GPU 上训练或推理得到逐面 `F x 6` cross field |
+| `structural_graph/` | 从 mesh 与 field 生成 geometry/field arcs，并按整条 arc 稀疏化 |
+| `weak_layout_pipeline/` | 角色分类、逐面尺寸场、自动 gsize、评价和可选 fitting |
+| `weak_layout_pipeline/backend/` | 读取 `face_density.txt` 的 adaptive MIQ |
+| `backend/` | 冻结的 legacy MIQ/QEx、评价工具和第三方后端接口 |
+
+当前生成模式不把看不到 `face_density.txt` 的 legacy Structural Graph selector 当作
+前置门槛。稀疏候选图由完整 density-aware MIQ/QEx 和最终质量门共同验收。
+
+详细入口和输出结构见
+[`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)，完整实验记录见
+[`weak_layout_pipeline/docs/EXPERIMENT_REPORT_ZH.md`](weak_layout_pipeline/docs/EXPERIMENT_REPORT_ZH.md)。
+
+## 服务器
+
+```text
+host:        10.8.176.167
+port:        48888
+user:        zym
+server root: /mnt/data2/trimesh2quad
+data:        /mnt/data2/trimesh2quad/data
+experiments: /mnt/data2/trimesh2quad/research_runs
+```
+
+Windows 上已经配置的私钥路径：
+
+```text
+C:\Users\lenovo\.ssh\neurcross_server_ed25519
+```
+
+PowerShell 连接：
+
+```powershell
+ssh -p 48888 `
+  -i C:\Users\lenovo\.ssh\neurcross_server_ed25519 `
+  zym@10.8.176.167
+```
+
+MobaXterm 图形界面配置：
+
+1. `Session` → `SSH`；
+2. Remote host 填 `10.8.176.167`；
+3. 勾选 `Specify username`，填写 `zym`；
+4. Port 填 `48888`；
+5. `Advanced SSH settings` → `Use private key`，选择上述 ED25519 私钥；
+6. 连接后进入 `/mnt/data2/trimesh2quad`。
+
+也可以从 PowerShell 直接让本机 MobaXterm 新建连接标签：
+
+```powershell
+& 'D:\Mobaxterm\MobaXterm\MobaXterm.exe' -newtab `
+  'ssh -p 48888 -i /drives/c/Users/lenovo/.ssh/neurcross_server_ed25519 zym@10.8.176.167'
+```
+
+服务器 ED25519 主机指纹应为：
+
+```text
+SHA256:LRyYUCLHf8ffZMCggkPN04hZBeycmMgmLHDyos8xqU4
+```
+
+如果网络没有到 `10.8.176.167` 的路由，先检查当前 WLAN 地址和网关，再由管理员
+PowerShell 添加只针对 `10.8.176.167/32` 的临时路由；不要照抄旧的本地 IP 或网关。
+私钥只能保留在本机，不得复制到仓库或实验报告。
+
+## 新会话从哪里开始
+
+连接服务器后先执行只读检查：
 
 ```bash
-cd structural_graph
-python -m structural_pipeline complete \
-  --mesh /path/to/input.obj \
-  --field /path/to/final_post_update_eval_cross_field.txt \
-  --geometry-graph /path/to/run/geometry/geometry_structural_graph.json \
-  --alignment-penalties 1 4 16 \
-  --output /path/to/run/complete_graph
-
-python -m structural_pipeline adapt-field \
-  --mesh /path/to/input.obj \
-  --field /path/to/final_post_update_eval_cross_field.txt \
-  --output /path/to/run/pd
+cd /mnt/data2/trimesh2quad
+pwd
+nvidia-smi
+git status --short --branch
 ```
 
-`complete_candidate_edges.txt` 是 geometry edges 与通过稳定性检查的 field arcs 的并集。
-旧 uniform 后端实验仍需先做 whole-arc selection；新的 adaptive 一体化入口先做
-whole-arc sparsification，再由实际读取尺寸场的 MIQ/QEx 和完整质量门联合验收，避免
-使用看不到 density 的旧 selector 提前否决候选图。
+服务器根目录保留数据、环境、第三方依赖和历史实验，但其中的 `.git` 不能当作可靠
+发布源。代码发布以 GitHub feature 分支为准；不要在服务器根目录直接覆盖用户数据。
 
-### 4. 运行统一后端
+最近一次端到端验证从 mesh 和 raw field 开始，没有读取旧图或固定 gsize：
 
-不提供结构边时，后端仅使用方向场：
-
-```bash
-cd backend
-bash scripts/run_backend.sh \
-  --mesh /path/to/input.obj \
-  --pd1 /path/to/PD1.txt \
-  --pd2 /path/to/PD2.txt \
-  --out /path/to/run/field_only \
-  --gsize <model-adaptive-gsize>
+```text
+/mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_multimodel_regenerated/integration_branch_latest_model_tri_test_v2
 ```
 
-需要结构约束时，仅增加可选的 `--edges`：
+最终网格：
 
-```bash
-cd backend
-bash scripts/run_backend.sh \
-  --mesh /path/to/input.obj \
-  --pd1 /path/to/PD1.txt \
-  --pd2 /path/to/PD2.txt \
-  --edges /path/to/selected_candidate_edges.txt \
-  --out /path/to/run/with_structure \
-  --gsize <model-adaptive-gsize>
+```text
+.../integration_branch_latest_model_tri_test_v2/final/quad.obj
 ```
 
-`gsize` 必须按模型尺度和复杂度自适应选择，不能对所有模型使用同一个固定值。后端只在收到非空结构边文件时展开 hard features，不再自动检测尖锐边，也没有模式参数。结构边数量和拓扑会直接决定 MIQ 是否过约束。
-
-## 结果验收
-
-后端进程返回码为 0 只表示程序结束，不能证明网格有效。至少检查：
-
-- `quad.obj` 的顶点数、面数和文件大小是否合理；
-- 是否为纯 quad、流形、符合预期的闭合/边界拓扑；
-- QEx 日志是否包含 `degenerate triangle`、cap 或 traced-to-point；
-- UV 是否存在翻转或零面积面；
-- 3D scaled Jacobian、平面度、表面偏差和 feature alignment。
-
-```bash
-python backend/src/eval/evaluate_3d.py \
-  /path/to/input.obj \
-  /path/to/quad.obj \
-  /path/to/eval3d.json \
-  --feature-angle 30
-```
-
-## 测试
-
-```bash
-cd structural_graph
-python tests/run_pytest.py -q
-```
-
-NeurCross 的 geometry initialization 契约测试位于 `neurcross/tests/`。Backend 需要在配置好原生依赖的 Linux 环境中重新构建和运行。
+该验证自动选择 `gsize=19`，输出 320 个闭合、连通、纯四边形且流形的面。
