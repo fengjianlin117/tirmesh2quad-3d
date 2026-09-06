@@ -1,0 +1,15 @@
+{
+  "alpha_field": 0.3,
+  "alpha_geometry": 0.45,
+  "alpha_junction": 0.35,
+  "alpha_structure": 0.55,
+  "guide_decay": 0.14,
+  "hard_decay": 0.06,
+  "max_neighbor_ratio": 1.35,
+  "minimum_layers": 3.0,
+  "rho_max": 1.8,
+  "rho_min": 0.55,
+  "smoothing_iterations": 3,
+  "smoothing_lambda": 0.3,
+  "soft_decay": 0.1
+}

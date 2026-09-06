@@ -9,7 +9,6 @@ TriMesh2Quad 3D 是一套从三角网格生成结构感知四边形网格的研�
 ```text
 repository: https://github.com/fengjianlin117/tirmesh2quad-3d.git
 branch:     feature/weak-layout-adaptive-pipeline
-pipeline implementation: 4db07ce8d410fe01ea912289c5ebbbc842a00dcc
 checkout:   use the latest HEAD of the branch
 ```
 
@@ -27,9 +26,10 @@ checkout:   use the latest HEAD of the branch
 - 合理且平滑变化的局部单元尺寸；
 - 闭合、连通、流形、无退化和良好的 scaled Jacobian/planarity。
 
-旧版 weak-layout 入口要求外部提供已经筛选的 Structural Graph 和固定 `gsize`。
-当前 feature 分支已经改为从原始 field 重新生成结构图，并让实际读取尺寸场的后端
-自动搜索 gsize。旧入口只为历史复现保留。
+旧版 weak-layout 入口要求外部提供已筛选图，随后又演变为自动搜索 `gsize` 的
+三角色启发式尺寸场。当前默认方法不再搜索分辨率，而是在固定方向场和显式
+`target-quads/gsize` 下联合选择可实现的 weak-layout arcs 并求约束尺寸场。旧入口
+只为历史复现和消融保留。
 
 ## 当前架构
 
@@ -37,20 +37,21 @@ checkout:   use the latest HEAD of the branch
 triangle OBJ + raw NeurCross F x 6 field
   │
   ├─ structural_graph/
-  │    permissive geometry extraction（默认）
+  │    geometry extraction
   │    → field-arc completion
   │    → whole-arc sparsification
   │
   ├─ weak_layout_pipeline/
-  │    direction-field audit
-  │    → hard_feature / soft_structure / field_guide 分类
-  │    → full adaptive scalar size field
-  │    → quality-gated automatic gsize search
+  │    逐 arc geometry / persistence / field evidence
+  │    → mandatory-first 初选
+  │    → 约束 log-density 尺寸场
+  │    → 一次 size-realizability 重选与最终尺寸场
   │
   └─ adaptive backend
        face_density.txt → density-aware MIQ
        → QEx
-       → topology / UV / surface / quality / structure gates
+       → signed quality 和分类型严格门
+       → 必要时仅一次保守 fallback
        → final/quad.obj
 ```
 
@@ -60,12 +61,13 @@ triangle OBJ + raw NeurCross F x 6 field
 |---|---|
 | `neurcross/` | GPU 上训练或推理得到逐面 `F x 6` cross field |
 | `structural_graph/` | 从 mesh 与 field 生成 geometry/field arcs，并按整条 arc 稀疏化 |
-| `weak_layout_pipeline/` | 角色分类、逐面尺寸场、自动 gsize、评价和可选 fitting |
+| `weak_layout_pipeline/` | 逐 arc evidence、两轮 graph selection、约束尺寸场、后端与评价 |
 | `weak_layout_pipeline/backend/` | 读取 `face_density.txt` 的 adaptive MIQ |
 | `backend/` | 冻结的 legacy MIQ/QEx、评价工具和第三方后端接口 |
 
-当前生成模式不把看不到 `face_density.txt` 的 legacy Structural Graph selector 当作
-前置门槛。稀疏候选图由完整 density-aware MIQ/QEx 和最终质量门共同验收。
+选择阶段不调用 MIQ。最终选中的 mandatory/optional arcs 全部作为 hard edges 进入
+一次 MIQ/QEx；只有失败时才允许删除一条最低 utility 的冲突 optional arc 再调用
+一次。自动 gsize、三角色、local reconcile 与 fitting 均不在默认主路径。
 
 详细入口和输出结构见
 [`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)，完整实验记录见
@@ -136,7 +138,7 @@ git status --short --branch
 服务器根目录保留数据、环境、第三方依赖和历史实验，但其中的 `.git` 不能当作可靠
 发布源。代码发布以 GitHub feature 分支为准；不要在服务器根目录直接覆盖用户数据。
 
-最近一次端到端验证从 mesh 和 raw field 开始，没有读取旧图或固定 gsize：
+以下是旧自动 gsize 流程的历史验证，仅用于回归比较，不再代表默认方法：
 
 ```text
 /mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_multimodel_regenerated/integration_branch_latest_model_tri_test_v2

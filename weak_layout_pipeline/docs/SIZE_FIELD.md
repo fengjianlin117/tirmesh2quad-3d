@@ -1,51 +1,54 @@
-# Adaptive Scalar Size Field
+# Constrained Scalar Size Field
 
-The field stores one positive target size `h_f` and density `rho_f=h0/h_f` per
-input face. `rho>1` is denser and `rho<1` is coarser.
-
-`h0` is the robust median edge length of the valid uniform quad mesh for the
-same model/gsize. If absent, the explicit fallback is
-`sqrt(surface_area/target_quad_count)`.
-
-The raw log density is
+The default solver stores
 
 ```text
-s_raw = alpha_G G + alpha_S S + alpha_J J + alpha_F F + s_spacing
-rho_raw = exp(s_raw)
+u_f = log(rho_f)
+h_f = h0 * exp(-u_f)
 ```
 
-`G` combines normal variation, dihedral angle, a curvature proxy, and inverse
-local edge scale. `S` combines face-dual geodesic distance to all three roles,
-junction/arc density, and distinct-semantic-arc spacing. If two distinct arcs
-have local spacing `w`, `s_spacing` enforces the soft cap `h <= w/m`. `F`
-combines transported fourfold variation, fast variation, per-face graph-field
-error, and face-dual distance to audited singularities.
-
-The sparse smoother solves
+and minimizes an area-weighted geometry base, dual-face smoothness, and
+selected-arc integer-capacity residuals:
 
 ```text
-min_s sum_f A_f (s_f-s_raw_f)^2
-    + lambda sum_(f,g) w_fg (s_f-s_g)^2.
+sum_f A_f (u_f-u_geo,f)^2
++ lambda_s sum_(f,g) w_fg (u_f-u_g)^2
++ lambda_i sum_a dist(integral_a exp(u)/h0 ds, positive integers)^2.
 ```
 
-Log-space pair projection enforces neighbor ratio limits. A monotone bisection
-shift then satisfies the clamped area budget exactly:
+`u_geo` is a mild area-centered normal-variation estimate. If its robust
+dynamic range is unreliable, the solver records that fact and uses a uniform
+base. It does not use the input triangle edge length as a local target-size
+signal. Direction-field inconsistency is handled by arc utility, not hidden by
+local refinement.
+
+Five fixed iterations freeze each arc's nearest positive integer capacity,
+linearize the exponential capacity, solve one sparse quadratic system, and
+project to:
 
 ```text
-sum_f A_f rho_f^2 = sum_f A_f.
+sum_f A_f exp(2 u_f) = sum_f A_f
+rho_min <= exp(u_f) <= rho_max
+exp(abs(u_f-u_g)) <= neighbor_ratio.
 ```
 
-Frozen defaults, selected before the all-model pass, are:
+Close disjoint selected arcs add a two-cell minimum corridor-capacity target.
+If the fixed budget cannot realize the corridor, the second selection pass
+rejects the lower-utility optional arc. Density is never increased without the
+global budget constraint.
 
-| Parameter | Value |
+The current six control groups are:
+
+| Control | Default |
 |---|---:|
-| alpha_G / alpha_S / alpha_J / alpha_F | 0.45 / 0.55 / 0.35 / 0.30 |
-| smoothing lambda | 0.30 |
-| rho min / max | 0.55 / 1.80 |
-| maximum neighbor ratio | 1.35 |
-| hard / soft / guide decay (bbox) | 0.06 / 0.10 / 0.14 |
-| minimum layers between distinct arcs | 3 |
+| persistence weight | 0.35 |
+| field-error weight | 0.75 |
+| realizability weight | 0.85 |
+| smoothness weight | 0.25 |
+| integer-capacity weight | 1.25 |
+| density constraints `(min,max,neighbor)` | `(0.55,1.80,1.35)` |
 
-Model4 used `h0=0.0795434491`, with budget ratio 1.0. The final density range
-and realized neighbor ratio are recorded in each `size_field.json`.
-
+Each solve writes exact budget/bound/gradation diagnostics, per-iteration
+capacity changes, per-arc final target integers and residuals, face values, and
+a PLY visualization. `adaptive.py` and `configs/legacy_adaptive.json` retain the
+old `G+S+J+F` formula solely for historical reproduction.

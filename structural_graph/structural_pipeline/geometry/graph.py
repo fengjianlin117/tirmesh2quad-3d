@@ -1329,6 +1329,97 @@ def _region_pair_boundary_evidence(
     }
 
 
+def _arc_boundary_evidence_v2(
+    mesh: TriangleMesh,
+    patch_pair: tuple[int, int],
+    edges: Iterable[Edge],
+    fits: tuple[PrimitiveFit, ...],
+    stability: Mapping[Edge, float],
+    config: GeometryConfig,
+) -> dict[str, Any]:
+    """Measure evidence on one traced arc, never on its whole patch pair.
+
+    The legacy extractor intentionally remains available through
+    ``arc_evidence_mode="patch-pair-v1"``.  The joint weak-layout pipeline uses
+    this v2 path so an isolated sharp mesh edge cannot promote disconnected
+    arcs that merely separate the same two fitted patches.
+    """
+
+    edge_list = tuple(edges)
+    angles: list[float] = []
+    lengths: list[float] = []
+    persistences: list[float] = []
+    for edge in edge_list:
+        incidences = mesh.edge_faces[edge]
+        first, local = int(incidences[0][0]), int(incidences[0][1])
+        angles.append(float(mesh.face_dihedral_deg[first, local]))
+        lengths.append(
+            float(np.linalg.norm(mesh.vertices[edge[1]] - mesh.vertices[edge[0]]))
+        )
+        persistences.append(float(stability.get(edge, 0.0)))
+    length_values = np.asarray(lengths, dtype=np.float64)
+    angle_values = np.asarray(angles, dtype=np.float64)
+    persistence_values = np.asarray(persistences, dtype=np.float64)
+    total_length = float(length_values.sum())
+    if total_length > 0.0:
+        mean_angle = float(np.average(angle_values, weights=length_values))
+        p90_angle = _weighted_quantile(angle_values, length_values, 0.90)
+        sharp_fraction = float(
+            length_values[angle_values >= config.mandatory_sharp_deg].sum()
+            / total_length
+        )
+        persistence = float(np.average(persistence_values, weights=length_values))
+    else:
+        mean_angle = p90_angle = sharp_fraction = persistence = 0.0
+    normalized_length = total_length / max(mesh.bbox_diagonal, 1.0e-30)
+    if len(fits) != 2:
+        raise ValueError("per-arc evidence requires exactly two adjacent patch fits")
+    transition = fits[0].surface_type != fits[1].surface_type
+    geometry_quality = float(
+        np.clip(
+            0.40 * mean_angle / max(config.seed_dihedral_deg, 1.0e-12)
+            + 0.20 * p90_angle / max(config.mandatory_sharp_deg, 1.0e-12)
+            + 0.15 * min(normalized_length / 0.10, 1.0)
+            + 0.10 * float(transition)
+            + 0.15 * persistence,
+            0.0,
+            1.0,
+        )
+    )
+    # Mandatory means sustained, persistent, macroscopic sharpness.  A single
+    # maximum angle is deliberately absent from this decision.
+    mandatory = bool(
+        p90_angle >= config.mandatory_sharp_deg
+        and sharp_fraction >= 0.60
+        and persistence >= (2.0 / 3.0)
+        and normalized_length >= 0.01
+    )
+    return {
+        "patch_pair": list(patch_pair),
+        "edge_count": len(edge_list),
+        "length": total_length,
+        "normalized_length": normalized_length,
+        "length_weighted_mean_dihedral_deg": mean_angle,
+        "length_weighted_p90_dihedral_deg": p90_angle,
+        "sharp_length_fraction": sharp_fraction,
+        "primitive_transition": transition,
+        "persistence": persistence,
+        "utility": geometry_quality,
+        "classification": (
+            "mandatory"
+            if mandatory
+            else "optional"
+            if geometry_quality >= config.boundary_optional_score
+            else "rejected"
+        ),
+        "mandatory_rule": (
+            "sustained_sharp_and_cross_preset_stable"
+            if mandatory
+            else None
+        ),
+    }
+
+
 def _adaptive_geometry_candidate_budget(
     arcs: list[dict[str, Any]],
     region_count: int,
@@ -1410,6 +1501,7 @@ def extract_geometry_graph(
     counters: OperationCounters | None = None,
     cache_dir: str | Path | None = None,
     code_version: str = "working-tree",
+    arc_evidence_mode: str = "patch-pair-v1",
 ) -> dict[str, Any]:
     """Extract a versioned geometry Structural Graph from a validated mesh."""
 
@@ -1417,6 +1509,10 @@ def extract_geometry_graph(
     chosen = resolve_config(config)
     if geometry_mode not in {"fast", "audit"}:
         raise ValueError("geometry_mode must be 'fast' or 'audit'")
+    if arc_evidence_mode not in {"patch-pair-v1", "per-arc-v2"}:
+        raise ValueError(
+            "arc_evidence_mode must be 'patch-pair-v1' or 'per-arc-v2'"
+        )
     counters = counters or OperationCounters()
     persistent = PersistentCache(cache_dir) if cache_dir is not None else None
     if fit_cache is None:
@@ -1548,18 +1644,44 @@ def extract_geometry_graph(
     )
     for patch_pair, edges in grouped_edges.items():
         counters.increment("boundary_pair_count")
-        evidence = _region_pair_boundary_evidence(
-            mesh, patch_pair, edges, selected.fits, stability, chosen
+        pair_evidence = (
+            _region_pair_boundary_evidence(
+                mesh, patch_pair, edges, selected.fits, stability, chosen
+            )
+            if arc_evidence_mode == "patch-pair-v1"
+            else None
         )
-        if evidence["classification"] == "rejected":
+        if (
+            arc_evidence_mode == "patch-pair-v1"
+            and pair_evidence is not None
+            and pair_evidence["classification"] == "rejected"
+        ):
             counters.increment("boundary_pairs_rejected_before_arc_tracing")
             counters.increment("boundary_edges_avoided", len(edges))
-            rejected_boundaries.append(evidence)
+            rejected_boundaries.append(pair_evidence)
             continue
         traced = _trace_edge_group(edges)
         counters.increment("raw_arc_count", len(traced))
         for vertices, arc_edges, closed in traced:
             fits = (selected.fits[patch_pair[0]], selected.fits[patch_pair[1]])
+            evidence = (
+                _arc_boundary_evidence_v2(
+                    mesh, patch_pair, arc_edges, fits, stability, chosen
+                )
+                if arc_evidence_mode == "per-arc-v2"
+                else pair_evidence
+            )
+            if evidence is None:
+                raise RuntimeError("missing legacy patch-pair evidence")
+            if evidence["classification"] == "rejected":
+                counters.increment("arcs_rejected_after_tracing")
+                rejected_boundaries.append(
+                    {
+                        **evidence,
+                        "stage": "per_arc_evidence_v2",
+                    }
+                )
+                continue
             edge_stability = [float(stability.get(edge, 0.0)) for edge in arc_edges]
             fitting_margin = min(_fit_margin(fit, chosen) for fit in fits)
             boundary_stability = min(edge_stability) if edge_stability else 0.0
@@ -1615,13 +1737,84 @@ def extract_geometry_graph(
                         },
                         "region_pair_boundary": evidence,
                         "mandatory_origin": (
-                            "auto_sharp_edge"
+                            str(
+                                evidence.get(
+                                    "mandatory_rule", "auto_sharp_edge"
+                                )
+                            )
                             if evidence["classification"] == "mandatory"
                             else None
                         ),
                     },
                 }
             )
+
+    if arc_evidence_mode == "per-arc-v2":
+        # Open mesh boundaries are explicit mandatory weak-layout arcs.  They
+        # are unavailable in the legacy closed-mesh contract and therefore
+        # only appear through the opt-in v2 API.
+        open_edges = sorted(
+            edge for edge, incidences in mesh.edge_faces.items()
+            if len(incidences) == 1
+        )
+        for vertices, arc_edges, closed in _trace_edge_group(open_edges):
+            patch_ids = sorted({
+                int(selected.face_patch_ids[int(mesh.edge_faces[edge][0][0])])
+                for edge in arc_edges
+            })
+            patch_fits = [selected.fits[patch] for patch in patch_ids]
+            incident_by_edge = [
+                [int(item[0]) for item in mesh.edge_faces[edge]]
+                for edge in arc_edges
+            ]
+            incident_faces = sorted({face for pair in incident_by_edge for face in pair})
+            length = float(sum(
+                np.linalg.norm(mesh.vertices[edge[1]] - mesh.vertices[edge[0]])
+                for edge in arc_edges
+            ))
+            arc_id = f"geo-{len(arcs):06d}"
+            edge_lists = [[int(u), int(v)] for u, v in arc_edges]
+            vertex_list = [int(vertex) for vertex in vertices]
+            open_evidence = {
+                "edge_count": len(arc_edges),
+                "length": length,
+                "normalized_length": length / max(mesh.bbox_diagonal, 1.0e-30),
+                "utility": 1.0,
+                "classification": "mandatory",
+                "mandatory_rule": "open_boundary",
+            }
+            arcs.append({
+                "arc_id": arc_id,
+                "id": arc_id,
+                "source": "geometry",
+                "constraint": "hard_mandatory",
+                "vertices": vertex_list,
+                "mesh_vertices": vertex_list,
+                "edges": edge_lists,
+                "mesh_edges": edge_lists,
+                "closed": bool(closed),
+                "length": length,
+                "adjacent_patches": patch_ids,
+                "patches": patch_ids,
+                "patch_surface_types": [fit.surface_type for fit in patch_fits],
+                "incident_faces": incident_faces,
+                "edge_incident_faces": incident_by_edge,
+                "fit_error": {
+                    "rms_normalized": max(fit.rms_normalized for fit in patch_fits),
+                    "normal_p95_deg": max(fit.normal_p95_deg for fit in patch_fits),
+                    "bic": sum(fit.bic for fit in patch_fits),
+                },
+                "confidence": 1.0,
+                "evidence": {
+                    "fitting_margin": min(_fit_margin(fit, chosen) for fit in patch_fits),
+                    "boundary_stability": 1.0,
+                    "edge_stability": [1.0] * len(arc_edges),
+                    "preset_support": {name: True for name in sorted(boundary_sets)},
+                    "region_pair_boundary": open_evidence,
+                    "mandatory_origin": "open_boundary",
+                },
+            })
+        counters.set("open_boundary_mandatory_arc_count", len(_trace_edge_group(open_edges)))
 
     arcs, budget_rejections, budget_report = _adaptive_geometry_candidate_budget(
         arcs, len(selected.patch_faces), chosen
@@ -1657,6 +1850,7 @@ def extract_geometry_graph(
         "candidate_edges": [[int(u), int(v)] for u, v in candidates],
         "diagnostics": {
             "geometry_mode": geometry_mode,
+            "arc_evidence_mode": arc_evidence_mode,
             "merge_hierarchy_run_count": len(segmentations),
             "initial_patch_count": selected.initial_patch_count,
             "invalid_initial_patch_count": selected.invalid_initial_patch_count,

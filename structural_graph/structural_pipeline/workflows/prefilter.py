@@ -32,8 +32,11 @@ class PrefilterConfig:
     max_cycle_rank_fraction: float = 0.05
     minimum_cycle_rank_budget: int = 8
     minimum_component_edge_count: int = 3
+    preserve_mandatory: bool = False
 
     def validate(self) -> None:
+        if type(self.preserve_mandatory) is not bool:
+            raise ValueError("preserve_mandatory must be a boolean")
         if not 1 <= self.minimum_preset_support <= 3:
             raise ValueError("minimum_preset_support must be in [1,3]")
         for label, value in (
@@ -209,8 +212,24 @@ def prefilter_structural_arcs(
     patches, total_area = _patch_evidence(normalized)
     rejected: list[dict[str, Any]] = []
     eligible: list[dict[str, Any]] = []
+    mandatory_ids = {
+        _arc_id(arc)
+        for arc in arcs
+        if chosen.preserve_mandatory
+        and (
+            "mandatory" in str(arc.get("constraint", "")).lower()
+            or bool(
+                arc.get("evidence", {}).get("mandatory_origin")
+                if isinstance(arc.get("evidence"), Mapping)
+                else False
+            )
+        )
+    }
 
     for arc in arcs:
+        if _arc_id(arc) in mandatory_ids:
+            eligible.append(arc)
+            continue
         edges = _arc_edges(arc)
         confidence = float(arc["confidence"])
         support = _preset_support(arc)
@@ -277,13 +296,20 @@ def prefilter_structural_arcs(
         chosen.minimum_cycle_rank_budget,
         int(math.floor(chosen.max_cycle_rank_fraction * mesh.vertex_count)),
     )
-    kept_ids: set[str] = set()
-    kept_edges: set[tuple[int, int]] = set()
+    kept_ids: set[str] = set(mandatory_ids)
+    kept_edges: set[tuple[int, int]] = {
+        edge
+        for arc in arcs
+        if _arc_id(arc) in mandatory_ids
+        for edge in _arc_edges(arc)
+    }
     for arc in sorted(
         eligible,
         key=lambda item: (-scores[_arc_id(item)], _priority(item)),
     ):
         arc_id = _arc_id(arc)
+        if arc_id in kept_ids:
+            continue
         trial_edges = kept_edges | _arc_edges(arc)
         topology = graph_topology(trial_edges, mesh_edge_count=mesh.edge_count)
         reason: str | None = None
@@ -347,6 +373,8 @@ def prefilter_structural_arcs(
             fragment_reasons[frozen] = "isolated_triangle_component"
     if fragment_edges:
         for arc_id in sorted(kept_ids):
+            if arc_id in mandatory_ids:
+                continue
             arc = arcs_by_id[arc_id]
             edges = _arc_edges(arc)
             touched = [
@@ -381,6 +409,7 @@ def prefilter_structural_arcs(
             "edge_count": edge_budget,
             "max_vertex_degree": chosen.max_vertex_degree,
             "cycle_rank": cycle_budget,
+            "mandatory_arc_count": len(mandatory_ids),
         },
         "input_arc_count": len(arcs),
         "eligible_arc_count": len(eligible),

@@ -28,6 +28,7 @@ from structural_graph.structural_pipeline.workflows.sparsify import (
     sparsify_structural_graph,
     write_sparsify_outputs,
 )
+from structural_graph.structural_pipeline.workflows.prefilter import PrefilterConfig
 from weak_layout_pipeline.backend.runner import sha256
 from weak_layout_pipeline.pipeline.auto_gsize import (
     AutoGSizePolicy,
@@ -48,6 +49,8 @@ def generate_structural_graph(
     geometry_preset: str = "permissive",
     alignment_penalties: tuple[float, float, float] = (1.0, 4.0, 16.0),
     backend_singularities: str | Path | None = None,
+    arc_evidence_mode: str = "patch-pair-v1",
+    preserve_mandatory: bool = False,
 ) -> dict[str, object]:
     """Generate, complete, and sparsify a fresh Structural Graph.
 
@@ -65,7 +68,10 @@ def generate_structural_graph(
     output.mkdir(parents=True)
     mesh_file = Path(mesh_path).resolve(strict=True)
     field_file = Path(raw_field_path).resolve(strict=True)
-    mesh = load_triangle_obj(mesh_file)
+    mesh = load_triangle_obj(
+        mesh_file,
+        require_closed=arc_evidence_mode != "per-arc-v2",
+    )
     raw_field = load_field_array(field_file)
 
     started = time.perf_counter()
@@ -94,6 +100,7 @@ def generate_structural_graph(
         compute_stability=True,
         geometry_mode="audit",
         cache_dir=output / "cache" / "geometry",
+        arc_evidence_mode=arc_evidence_mode,
     )
     write_geometry_outputs(mesh, geometry_graph, geometry_dir)
 
@@ -105,6 +112,7 @@ def generate_structural_graph(
         config=TraceConfig(
             alignment_penalties=tuple(float(value) for value in alignment_penalties),
             diagnostic_level="summary",
+            require_closed_mesh=arc_evidence_mode != "per-arc-v2",
         ),
         backend_singularities=backend_singularities,
         cache_dir=output / "cache" / "completion",
@@ -121,7 +129,11 @@ def generate_structural_graph(
         mesh,
         require_unique_global_edges=False,
     )
-    sparse = sparsify_structural_graph(mesh, completed_graph)
+    sparse = sparsify_structural_graph(
+        mesh,
+        completed_graph,
+        PrefilterConfig(preserve_mandatory=preserve_mandatory),
+    )
     write_sparsify_outputs(sparse, sparse_dir)
     sparse_graph = sparse["sparse_graph"]
     graph_path = sparse_dir / "sparsified_structural_graph.json"
@@ -129,6 +141,8 @@ def generate_structural_graph(
         "schema_version": "weak-layout.generated-structural-graph.v1",
         "source_policy": "fresh mesh plus raw F x 6 field; no pre-existing graph",
         "geometry_preset": geometry_preset,
+        "arc_evidence_mode": arc_evidence_mode,
+        "preserve_mandatory": preserve_mandatory,
         "alignment_penalties": list(alignment_penalties),
         "mesh": str(mesh_file),
         "mesh_sha256": mesh.sha256,

@@ -1,55 +1,69 @@
-# Weak-Layout Method
+# Weak-Layout Joint Method
 
-## Contracts and frozen inputs
+## Fixed contracts
 
-OBJ faces are read in file order. Indexed PD files must contain every face id
-exactly once in the same order. Each direction is checked for finite, nonzero
-values, projected into its triangle tangent plane, normalized, and completed to
-an orthonormal frame. The selected graph is consumed as-is; no graph extraction
-or reselection occurs.
+OBJ faces and raw `F x 6` field rows retain file order. The field adapter only
+projects and normalizes the supplied field; the default method never optimizes
+or locally reconciles it. The adaptive MIQ and QEx binaries are fixed inputs.
 
-Every semantic arc preserves its id, source, ordered vertices and mesh edges,
-endpoints/closure when present, confidence, constraint/evidence, and incident
-faces. Geometry arcs carrying mandatory, sharp, or hard evidence become
-`hard_feature`; other geometry arcs become `soft_structure`; field-derived arcs
-become `field_guide`.
+## Candidate evidence
 
-## Graph-field compatibility
+Geometry extraction, singularity/separatrix completion, and whole-arc topology
+prefiltering are reused. The v2 geometry API traces independent arcs before it
+computes evidence. Each geometry arc receives length-weighted mean and P90
+dihedral, sharp-length fraction, cross-preset persistence, primitive transition,
+and normalized length. A patch-pair maximum angle is not used for mandatory
+classification.
 
-For each structural edge tangent and each incident face the implementation
-measures
+Field compatibility is the length-weighted fourfold tangent error
 
 ```text
-min(angle(t,+/-PD1), angle(t,+/-PD2)) in [0,45] degrees.
+min(angle(t,+/-PD1), angle(t,+/-PD2)) / 45 degrees.
 ```
 
-Reports contain weighted mean, median, P95, maximum, preferred branch, branch
-consistency, low-alignment length/fraction, source, confidence, and per-face
-errors. Model4's mean of arc means is 12.400 degrees.
+There are only two selection states. User boundaries, open boundaries, and
+sustained macroscopic cross-preset-stable sharp arcs are mandatory. Every other
+geometry or field arc is optional. Source is evidence provenance, not a backend
+role.
 
-## Optional local reconciliation
+## Two deterministic selection passes
 
-In a two-ring structural band, directions are represented by `z=exp(i*4*theta)`.
-A sparse complex system combines observation fidelity, face-adjacency transport,
-and graph-tangent targets. Solutions are normalized back to the unit circle and
-converted to tangent frames. Faces outside the band are byte-preserved.
+Optional utility is
 
-For Model4, 338 faces (198 seed faces) were eligible. Mean/P95/max changes were
-3.167/13.146/25.571 degrees. Backend diagnostics provide the before/after
-topological audit: singularities stayed at 16, seam entries changed 118 to 114,
-and no UV orientation flips were introduced in the final frozen-default run.
+```text
+geometry quality
++ lambda_persistence * persistence
+- lambda_field * normalized field error
+- lambda_realizability * realizability error.
+```
 
-## Fitting and rollback
+Selection is whole-arc and mandatory-first. It enforces unique structural mesh
+edges, legal intersections, maximum structural degree, an edge budget, and a
+cycle-rank budget. No selection pass calls MIQ.
 
-Quad-edge chains are matched to hard/soft arcs with spatial, tangent, and length
-costs. High-cost or disconnected matches are skipped. Each conservative update
-combines structural targets, cross-field direction targets, local `h(x)` edge
-length targets, best-fit quad planes, and umbrella smoothing. Every iteration is
-projected back to the input triangle surface.
+The first pass omits size realizability. After the initial size solve, each arc
+receives an integer-capacity residual and continuous-polyline corridor-conflict
+evidence. The optional set is selected once more; then the final size field is
+solved. All final mandatory and optional edges are exported to MIQ as hard
+features.
 
-The candidate is accepted only if topology remains valid, surface error does not
-regress, scaled Jacobian and planarity stay safe, and structural alignment
-improves. Model4 matched 38/40 arcs; the candidate did not improve structural
-alignment and increased maximum surface error, so rollback correctly published
-`quad_pre_fit.obj` as `quad_final.obj`.
+MIQ/QEx is called once normally. If backend or strict evaluation fails, one
+lowest-utility conflicting optional arc may be removed, the size field is
+resolved, and MIQ/QEx may be called once more. There is no unbounded search.
 
+## Evaluation
+
+Scaled Jacobian uses a signed corner cross product relative to the nearest
+source-surface normal, so inverted and concave corners are negative. Structural
+distance is measured from samples on source arc segments to continuous output
+quad-edge segments. Size fidelity compares each unique output edge length with
+the target size of its nearest source face.
+
+Failures are reported separately as topology, surface, UV, structure, field,
+quality, MIQ, or QEx failures.
+
+## Historical paths
+
+`roles.py`, `adaptive.py`, `auto_gsize.py`, local reconciliation, fitting, and
+the legacy fixed-input CLI remain available for reproducing earlier experiments.
+They are not imported by the default joint algorithm.

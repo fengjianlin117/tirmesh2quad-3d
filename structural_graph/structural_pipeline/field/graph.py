@@ -1316,7 +1316,10 @@ def complete_field_graph(
         try:
             graph = validate_structural_graph(
                 graph,
-                load_triangle_obj(contract_mesh_path),
+                load_triangle_obj(
+                    contract_mesh_path,
+                    require_closed=config.require_closed_mesh,
+                ),
                 require_unique_global_edges=True,
             )
         except (ContractError, OSError, ValueError) as exc:

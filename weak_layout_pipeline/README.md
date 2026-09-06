@@ -1,99 +1,123 @@
-# Weak-Layout Adaptive Pipeline
+# Weak-Layout Joint Graph–Size Pipeline
 
-This directory is an independent adaptive meshing implementation. Its current
-entry point imports the repository's Structural Graph generator but does not
-modify that module or the frozen legacy backend.
+The default workflow keeps the input cross field fixed and jointly chooses a
+sparse, realizable structural skeleton and a constrained scalar size field.
+Structural arcs are candidates for a weak layout; they need not form closed
+patches or a complete layout.
 
-## Pipeline
+## Default data flow
 
 ```text
-triangle OBJ + raw NeurCross F x 6 field
-  -> current Structural Graph geometry extraction (permissive by default)
-  -> field-arc completion and whole-arc sparsification
-  -> strict field adapter / optional local reconciliation
-  -> semantic arc roles
-  -> area-budgeted scalar size field
-  -> quality-gated automatic gsize search
-  -> role-aware adaptive MIQ (face_density.txt is a required backend input)
-  -> frozen QEx
-  -> conservative surface-constrained fitting with rollback
-  -> strict evaluation gates
+triangle OBJ + fixed raw F x 6 field
+  -> geometry and field whole-arc candidates
+  -> per-arc geometry/persistence/field evidence
+  -> mandatory-first initial whole-arc selection
+  -> constrained log-density solve
+  -> one size-realizability selection update
+  -> final constrained log-density solve
+  -> density-aware MIQ + frozen QEx exactly once
+  -> at most one conservative conflicting-optional-arc fallback
+  -> signed quality and category-specific evaluation gates
 ```
 
-The generated graph is evaluated by the complete density-aware backend. The
-legacy uniform-MIQ Structural Graph selector is not used as a prerequisite,
-because it cannot observe the adaptive size field.
+`geometry` and `field` identify evidence sources only. There are two selection
+states: `mandatory` and `optional`. Every selected arc in either state is
+written to the backend hard-edge file. Mandatory arcs are never deleted.
 
-The default constraint policy sends only `hard_feature` edges to MIQ.
-`soft_structure` and `field_guide` affect size/field/fitting without becoming
-rigid MIQ constraints. `--constraint-mode legacy-all-hard` is retained only for
-equivalence and ablation experiments.
+The default method does not call automatic gsize search, local field
+reconciliation, fitting, the three-role classifier, or the legacy
+`G+S+J+F` density formula.
 
-## Reproduce
+## Run one model
 
-From `/mnt/data2/trimesh2quad`:
-
-```bash
-export PYTHONPATH="$PWD"
-bash weak_layout_pipeline/backend/build_backend.sh
-bash weak_layout_pipeline/scripts/run_all.sh \
-  research_runs/2026-09-05_weak_layout_adaptive_replay
-```
-
-## Current end-to-end entry point
-
-Run one model from its mesh and raw `F x 6` field. Do not pass an existing graph
-or a fixed gsize:
+From a checkout of `feature/weak-layout-adaptive-pipeline`:
 
 ```bash
 export PYTHONPATH="$PWD"
 .venv/bin/python -m weak_layout_pipeline.pipeline.cli \
   --mesh data/model_tri_test.obj \
   --field /path/to/final_cross_field.txt \
-  --geometry-preset permissive \
+  --target-quads 320 \
   --miq weak_layout_pipeline/backend/run_weak_layout_miq \
   --qex backend/src/backend/full_miq/run_qex_from_miq \
-  --out research_runs/my_generated_adaptive_run
+  --out research_runs/2026-09-06_model-tri-test_ours_<run-id>
 ```
 
-The final mesh is published as `final/quad.obj`. The output also retains the
-fresh geometry/complete/sparse graphs, every gsize attempt, its per-face
-`size_field/face_density.txt`, exact backend argv, hashes, and quality gates.
+Use `--gsize` instead of `--target-quads` when a backend resolution is already
+fixed. Exactly one is required. The output directory must not exist.
 
-Optional `--field-mode local-reconcile` and `--fit` apply reconciliation and
-rollback-protected fitting to every evaluated candidate. A custom automatic
-search policy can be supplied with `--gsize-policy policy.json`.
+The six numerical control groups are centralized in
+`pipeline.joint.JointConfig`; the checked-in defaults are in
+`configs/default.json`.
 
-## Legacy fixed-input compatibility
+## Output contract
 
-The old explicit mode remains available for reproducing earlier experiments:
+Every joint run records:
+
+```text
+config.json                 git_state.json
+environment.json            input_manifest.json
+commands.sh                 pipeline_report.json
+arc_evidence.json           initial_selection.json
+final_selection.json        size_field/{initial,final,...}/
+backend/{primary,fallback}/ metrics.json
+runtime.json                failures.json
+visualizations/             summary.md
+stdout.log                  stderr.log
+```
+
+The report contains evidence and mandatory reasons for every arc, both
+selection passes, rejection reasons, integer capacities and residuals, the
+size-field change, exact backend argv and hashes, backend call count, fallback
+status, and categorized failures. Direct children of `research_runs/` are also
+appended to `research_runs/EXPERIMENT_INDEX.csv`.
+
+## Frozen comparisons
+
+`scripts/run_joint_experiments.py` runs without resolution search:
+
+- B0: fixed field + uniform size + no graph;
+- B1: fixed field + initial fixed graph + uniform size;
+- B2: fixed field + initial fixed graph + constrained size;
+- Ours: two-pass joint graph selection + constrained size.
+
+```bash
+.venv/bin/python -m weak_layout_pipeline.scripts.run_joint_experiments \
+  --manifest /path/to/cases.json \
+  --research-root /mnt/data2/trimesh2quad/research_runs \
+  --miq /mnt/data2/trimesh2quad/weak_layout_pipeline/backend/run_weak_layout_miq \
+  --qex /mnt/data2/trimesh2quad/backend/src/backend/full_miq/run_qex_from_miq
+```
+
+Each case supplies `model`, `mesh`, `field`, and a list of explicit `targets`.
+The suite writes same-resolution, nearest matched-count, Pareto,
+retriangulation, field-arc, historical-arc, and negative-result records.
+
+## Legacy and ablation paths
+
+The earlier generated adaptive pipeline remains available only when explicitly
+requested:
 
 ```bash
 .venv/bin/python -m weak_layout_pipeline.pipeline.cli \
-  --mesh data/model4_tri.obj \
-  --pd1 research_runs/2026-09-04_structural_graph_v2_performance/after/pd/PD1.txt \
-  --pd2 research_runs/2026-09-04_structural_graph_v2_performance/after/pd/PD2.txt \
-  --graph research_runs/2026-09-04_structural_graph_v2_performance/final/selection/selected_structural_graph.json \
-  --gsize 38 --size-mode full --constraint-mode role-aware \
+  --legacy-auto-gsize \
+  --mesh data/model_tri_test.obj \
+  --field /path/to/final_cross_field.txt \
   --miq weak_layout_pipeline/backend/run_weak_layout_miq \
   --qex backend/src/backend/full_miq/run_qex_from_miq \
-  --out /tmp/model4-weak-layout
+  --out research_runs/legacy_reproduction_<run-id>
 ```
 
-This mode requires all of `--pd1`, `--pd2`, `--graph`, and `--gsize`. It is not
-the default current workflow. Output paths must not already exist, so
-experiments cannot silently overwrite evidence.
+The old fixed `--pd1 --pd2 --graph --gsize` form is also retained. Its role
+classification, local reconcile, fitting, ablation size modes, automatic
+gsize utilities, and old density defaults remain in their original modules.
+The old density config was moved to `configs/legacy_adaptive.json`.
 
 ## Tests
 
 ```bash
-PYTHONPATH="$PWD" .venv/bin/pytest -q weak_layout_pipeline/tests
+PYTHONPATH="$PWD:$PWD/structural_graph" \
+  .venv/bin/pytest -q weak_layout_pipeline/tests
+
+.venv/bin/python structural_graph/tests/run_pytest.py structural_graph/tests -q
 ```
-
-The completed run, exact argv records, binary hashes, and reports are in
-`/mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_adaptive`.
-
-The complete Chinese implementation and experiment report is available at
-[`docs/EXPERIMENT_REPORT_ZH.md`](docs/EXPERIMENT_REPORT_ZH.md). It also records
-the gsize/quad-count comparison caveat and the limits of the current Model4-only
-validation.
