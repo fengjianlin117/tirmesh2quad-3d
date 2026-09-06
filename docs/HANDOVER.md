@@ -2,115 +2,305 @@
 
 > 更新时间：2026-09-06（Asia/Shanghai）
 
-## 1. 项目背景
-
-本项目研究如何把 triangle mesh 转换为结构感知 quad mesh。NeurCross 提供逐面
-四向场，Structural Graph 从几何和场中提取语义结构弧，weak-layout pipeline
-构造局部尺寸场，adaptive MIQ/QEx 最终生成和验收四边形网格。
-
-当前代码源是：
+## 1. 当前发布状态
 
 ```text
 GitHub: https://github.com/fengjianlin117/tirmesh2quad-3d.git
 branch: feature/weak-layout-adaptive-pipeline
-pipeline implementation: 4db07ce8d410fe01ea912289c5ebbbc842a00dcc
-checkout: use the latest HEAD of the branch
-main:   b1c828ed514c210632163de9cd6d62140588159f
+joint 实现与正式实验 commit: ea88a456909fa0367ebb1f4767becac91d595d44
+main: b1c828ed514c210632163de9cd6d62140588159f
 ```
 
-feature 分支的初版只能读取外部 `selected_structural_graph.json`，并要求手工指定
-`gsize`。现在默认生成模式已经解决这三个接口缺口：
+GitHub feature 分支是代码发布源。`main`、原始 NeurCross、旧 Structural Graph、旧
+MIQ/QEx baseline 和历史实验均保留；不要强推 `main`，也不要覆盖服务器已有输出。
 
-1. 调用仓库当前 Structural Graph 模块现场生成图；
-2. 将 `face_density.txt` 明确传给 adaptive MIQ；
-3. 根据模型面数建立搜索区间，再通过完整质量门自动确定 gsize。
-
-## 2. 当前端到端架构
+服务器上的干净、可复现实验检出为：
 
 ```text
-triangle OBJ
-+ raw field (F x 6, OBJ face order)
-        ↓
-field adapter → PD1.txt / PD2.txt
-        ↓
-Structural Graph
-  permissive geometry（默认）
-  → complete field arcs
-  → sparsify whole arcs
-        ↓
-Weak-layout
-  field audit / optional local reconcile
-  → role classification
-  → adaptive scalar size field
-        ↓
-automatic gsize search
-  每个候选都重新构造 h0、rho 和 face_density.txt
-        ↓
-density-aware MIQ → QEx → strict evaluation gates
-        ↓
-final/quad.obj
+/mnt/data2/trimesh2quad/research_runs/source_checkouts/2026-09-06_joint_ea88a45_bundle
 ```
 
-角色语义：
+该检出来自保留在同目录的 `ea88a45.bundle`，分支正确、dirty=false。服务器直接访问
+GitHub 曾不稳定，因此后续若需冻结新提交，优先使用新的 bundle 和新的检出目录。
 
-- `hard_feature`：进入 MIQ hard features，也参与尺寸场和 fitting；
-- `soft_structure`：影响尺寸场、局部场协调和 fitting，不作为刚性 MIQ 约束；
-- `field_guide`：影响尺寸场和方向评价，不要求逐输入边重合。
-
-尺寸场约定：
+## 2. 默认算法
 
 ```text
-rho_f = h0 / h_f
-rho > 1  局部更密
-rho < 1  局部更稀
+triangle OBJ + fixed raw F x 6 direction field
+  -> geometry/field whole-arc candidates
+  -> per-arc geometry, persistence and field evidence
+  -> mandatory-first initial selection z0
+  -> constrained log-density solve u0
+  -> one capacity/corridor realizability update z1
+  -> final constrained log-density solve u1
+  -> density-aware MIQ + frozen QEx once
+  -> at most one conflicting-optional-arc fallback
+  -> signed, category-specific evaluation gates
 ```
 
-adaptive 后端的实际接口为：
+方向场全程固定。Structural graph 是稀疏 weak layout，不要求闭合分块。`geometry` 和
+`field` 只表示 evidence source；选择状态只有 `mandatory` 和 `optional`。Mandatory
+包括显式用户边界、开放边界，以及长、跨尺度稳定的真实尖锐结构。其余 geometry
+arc 和 field arc 均为 optional。
+
+geometry v2 先 trace 独立 arc，再逐 arc 计算长度加权 mean/P90 dihedral、sharp-length
+fraction、preset persistence、primitive transition 和 normalized length；不再把一个
+patch-pair 的 `max_angle` 传播给所有 arc。
+
+Optional utility 为 geometry quality、persistence、四向场误差和尺寸可实现性的组合。
+选择满足 whole-arc、degree、edge/cycle budget、无非法交叉、无重复或非流形边、
+corridor capacity 等约束。Mandatory 永不删除。选中的 mandatory 和 optional 全部写入
+同一个 backend hard-edge 文件；选择阶段不调用 MIQ。
+
+尺寸变量为：
 
 ```text
-run_weak_layout_miq mesh.obj PD1.txt PD2.txt face_density.txt output_prefix gsize [hard_edges.txt]
+u_f = log(rho_f)
+h_f = h0 * exp(-u_f)
 ```
 
-不要再用 legacy uniform selector 的失败直接否决新版 pipeline，因为该 selector 不读取
-尺寸场。当前流程在 whole-arc sparsify 后直接运行完整 density-aware backend，并用
-UV、拓扑、表面误差、scaled Jacobian、planarity、场对齐和结构覆盖共同判定。
+基础场只用曲率估计，不可靠时回退 uniform；不再读取输入三角网格边长作为目标尺度，
+也不再使用 field、junction 或三角色距离衰减信号。求解器对 area base、dual
+smoothness 和选中 arc 的整数容量残差做 5 次稀疏线性化/投影，同时严格满足预算、
+bounds 和 gradation。第一次求解返回所有可行迭代中容量残差最小者；第二次从 `u0`
+出发完成固定 5 次联合目标迭代，以保证最终 graph 对 `u1` 有实际反馈。
 
-## 3. 仓库和服务器目录
+## 3. 主要源码
 
-仓库模块：
+新增核心模块：
 
 ```text
-neurcross/                 cross-field 训练/推理
-structural_graph/          当前结构图生成模块
-weak_layout_pipeline/      一体化 adaptive pipeline
-weak_layout_pipeline/backend/run_weak_layout_miq.cpp
-backend/                   legacy MIQ、QEx 和评价工具
+weak_layout_pipeline/pipeline/joint.py
+weak_layout_pipeline/structural_lines/evidence.py
+weak_layout_pipeline/structural_lines/selection.py
+weak_layout_pipeline/size_field/constrained.py
+weak_layout_pipeline/scripts/run_joint_experiments.py
+weak_layout_pipeline/scripts/make_retriangulation_case.py
+weak_layout_pipeline/tests/test_joint.py
 ```
 
-服务器：
+重要修改：
 
 ```text
-登录:       zym@10.8.176.167:48888
-工程根目录: /mnt/data2/trimesh2quad
-Python:     /mnt/data2/trimesh2quad/.venv/bin/python
-数据:       /mnt/data2/trimesh2quad/data
-实验:       /mnt/data2/trimesh2quad/research_runs
-adaptive MIQ:
-  /mnt/data2/trimesh2quad/weak_layout_pipeline/backend/run_weak_layout_miq
-QEx:
-  /mnt/data2/trimesh2quad/backend/src/backend/full_miq/run_qex_from_miq
+structural_graph/structural_pipeline/geometry/graph.py
+structural_graph/structural_pipeline/field/graph.py
+structural_graph/structural_pipeline/workflows/prefilter.py
+weak_layout_pipeline/pipeline/generated.py
+weak_layout_pipeline/pipeline/cli.py
+weak_layout_pipeline/pipeline/evaluate.py
+weak_layout_pipeline/configs/default.json
+weak_layout_pipeline/configs/legacy_adaptive.json
+weak_layout_pipeline/docs/{SIZE_FIELD,WEAK_LAYOUT_METHOD}.md
 ```
 
-GitHub 是代码发布源。服务器根目录主要承担数据、环境、依赖和实验运行，其中历史
-`.git` 元数据不完整；不要在这里执行破坏性的 reset/clean，也不要删除
-`research_runs/`、大写历史目录 `NeurCross/` 或其他用户输出。
+`evaluate.py` 现在使用相对最近源面法向的 signed scaled Jacobian，能检测 inverted/
+concave quad；structure coverage 使用到连续 polyline segment 的距离；size fidelity
+比较实际 quad edge scale 和局部 target size；失败分为 topology、surface、UV、
+structure、field、quality 和 evaluation exception。
 
-## 4. 如何连接服务器
+## 4. 默认入口
 
-本机 SSH 私钥：
+必须显式给定 `--target-quads` 或 `--gsize`，二者选一。默认路径不做 resolution search。
+
+```bash
+cd /mnt/data2/trimesh2quad/research_runs/source_checkouts/2026-09-06_joint_ea88a45_bundle
+export PYTHONPATH="$PWD:$PWD/structural_graph"
+
+/mnt/data2/trimesh2quad/.venv/bin/python \
+  -m weak_layout_pipeline.pipeline.cli \
+  --mesh /mnt/data2/trimesh2quad/data/<model>.obj \
+  --field /path/to/<model>_cross_field.txt \
+  --target-quads 400 \
+  --miq /mnt/data2/trimesh2quad/weak_layout_pipeline/backend/run_weak_layout_miq \
+  --qex /mnt/data2/trimesh2quad/backend/src/backend/full_miq/run_qex_from_miq \
+  --out /mnt/data2/trimesh2quad/research_runs/<new-run-name>
+```
+
+输出目录必须预先不存在。默认 CLI 只需 mesh、fixed field、显式分辨率、MIQ、QEx 和
+输出目录；核心数值控制集中在 `JointConfig` 与 `configs/default.json`。
+
+## 5. 降级为 legacy/ablation 的功能
+
+以下内容没有删除，但已移出默认方法：
+
+- `pipeline/auto_gsize.py` 和 `scripts/search_gsize.py`；
+- `hard_feature / soft_structure / field_guide` 三角色系统；
+- `G + S + J + F` 启发式密度公式；
+- `local-reconcile`、fitting；
+- `geometry-only / structure-only / field-only` size modes；
+- 多 geometry preset 的默认暴露。
+
+旧自动搜索必须显式加 `--legacy-auto-gsize`。旧固定输入形式
+`--pd1 --pd2 --graph --gsize` 继续可用。旧尺寸配置已移到
+`weak_layout_pipeline/configs/legacy_adaptive.json`。
+
+## 6. 不可变输出契约
+
+每个 joint/formal run 至少保存：
 
 ```text
-C:\Users\lenovo\.ssh\neurcross_server_ed25519
+config.json                 git_state.json
+environment.json            input_manifest.json
+commands.sh                 pipeline_report.json
+arc_evidence.json           initial_selection.json
+final_selection.json        size_field/{initial,final}/
+backend/                    metrics.json
+runtime.json                failures.json
+visualizations/             summary.md
+stdout.log                  stderr.log
+```
+
+报告含完整 arc evidence、mandatory 原因、两轮选择、拒绝原因、容量/整数目标/残差、
+两轮尺寸场变化、后端 argv/返回码/调用次数、fallback、输入/配置/输出哈希和分类型失败。
+服务器的追加索引为：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/EXPERIMENT_INDEX.csv
+```
+
+当前有 97 行（表头 + 三轮各 32 个正式 run）。不得修改或删除旧行。
+
+## 7. 测试状态
+
+算法 commit `ea88a456...` 上的最终结果：
+
+```text
+Windows/local:
+  python -m pytest weak_layout_pipeline/tests -q
+  35 passed, 3 skipped
+
+  python -m mypy --follow-imports=skip --ignore-missing-imports <7 core files>
+  Success: no issues found
+
+  black --check <new/core files>
+  passed
+
+Linux/server clean checkout:
+  structural_graph/tests/run_pytest.py structural_graph/tests -q
+  132 passed
+
+  python -m pytest weak_layout_pipeline/tests -q
+  35 passed, 3 skipped
+
+  python -m compileall -q weak_layout_pipeline structural_graph/structural_pipeline
+  passed
+```
+
+服务器 venv 没有 mypy，因此静态检查在本地同一提交完成。Windows 的 Structural Graph
+全量测试为 124 passed、1 skipped、7 个平台/依赖失败；失败项依赖 POSIX 进程组、
+symlink 权限、shell 脚本或 libigl，Linux 干净检出的 132 项全部通过。
+
+新增测试覆盖逐 arc mandatory、mandatory 不删除、field error utility、budget/bounds/
+gradation、容量残差、corridor 冲突拒绝、确定性、0 field arc、后端调用上限、signed
+Jacobian、连续 segment 距离、全部 selected arc 进入 hard-edge，以及 selection 改变后
+带 `initial_u` 的最终尺寸场必须改变。
+
+## 8. 正式实验
+
+最终 suite：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/suites/2026-09-06_joint_graph_size_e2077064
+```
+
+冻结 manifest：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/manifests/2026-09-06_joint_0d56090.json
+SHA256 e77ffd1dc7ebebbec186d53ec3e98385e7287e94d4a6f56948d3371b53aab802
+```
+
+32 个 run 均使用相同 fixed field、显式 target/gsize 和同一 MIQ/QEx，没有自动搜索。
+B0=field+uniform+no graph，B1=field+initial graph+uniform，B2=field+initial graph+
+constrained size，Ours=两轮 graph selection+constrained size。
+
+方法成功率：
+
+| Method | 严格门通过 |
+|---|---:|
+| B0 | 0/8 |
+| B1 | 0/8 |
+| B2 | 1/8 |
+| Ours | 1/8 |
+
+Ours 全量结果：
+
+| Model | Target | z0 -> z1 (mandatory+optional) | Quads | signed SJ min / P05 | 结果 |
+|---|---:|---|---:|---|---|
+| model4_tri | 676 | 32+0 -> 32+0 | 582 | -0.0553 / 0.7257 | surface, quality fail |
+| model4_tri | 900 | 32+0 -> 32+0 | 806 | -0.0381 / 0.7717 | quality fail |
+| model4_tri | 1156 | 32+0 -> 32+0 | 1039 | -0.0412 / 0.7464 | quality fail |
+| model4_retriangulated | 900 | 22+0 -> 22+0 | 792 | -0.1112 / 0.6933 | topology, surface, UV, quality fail |
+| model_tri_test | 256 | 39+0 -> 39+0 | 175 | 0.7141 / 0.9695 | surface, UV, structure fail |
+| model_tri_test | 320 | 39+0 -> 39+0 | 342 | 0 / 0.9686 | quality fail |
+| model_tri_test | 400 | 39+0 -> 39+0 | 411 | 0.6545 / 0.9666 | success |
+| model_tri | 1024 | 64+19 -> 64+0 | 115 | -0.9941 / 0.9999 | topology, surface, UV, structure, quality fail |
+
+完整同分辨率、匹配面数和 Pareto 数据分别在 `same_resolution.csv`、
+`matched_quad_count.csv` 和 `pareto.csv`。结果不能证明 Ours 全面优于 B2：多数小模型
+没有 optional arc 被保留，Ours 与 B2 很接近；唯一 Ours 成功案例
+`model_tri_test@400` 也是 B2 成功案例。Ours 相对 B0 常明显降低 planarity 和 surface
+error，但严格 signed quality 或其他门仍会否决输出。
+
+完整性审计：32/32 run 文件契约齐全，32/32 git state 为该 commit 且 dirty=false；
+8/8 Ours 的最终 hard-edge 文件与 selection 完全一致；8/8 backend_calls=1，均未触发
+fallback；第一次尺寸求解容量平均残差 7 个下降、1 个持平且从未增加；8/8 最终密度
+相对初始密度非零变化，`rho_linf` 范围约 0.00172–0.13972；预算相对误差约为机器
+精度，最大邻面密度比不超过 1.35。
+
+## 9. 重三角化、field arc 和历史案例
+
+重三角化输入保存在：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/2026-09-06_model4_retriangulation_input_0d56090
+```
+
+它在二面角不超过 5 度的范围内确定性翻转 172 条对角线，并通过最近参考面后切向投影/
+定向 frame 重建转移 fixed field。原 model4@900 与重三角化版本的 Ours 结果分别为：
+
+```text
+selected arcs: 32 vs 22
+field arc candidates: 1 vs 3
+quad count: 806 vs 792
+failure: quality vs topology+surface+UV+quality
+```
+
+因此当前输入三角化不变性测试是负结果。它也满足“至少一个确实生成 field arc 的
+模型”：原 model4 有 1 条，重三角化版本有 3 条。
+
+历史 Arc3/Arc4 的精确独立 arc ID 映射在旧记录中不存在，不能诚实断言“Arc3 被保留、
+Arc4 被拒绝”。当前 model4 hard edges 与历史 85-edge 成功 artifact 重合 77 条
+（90.588%），与 239-edge 失败 complete graph 重合 97 条（40.586%）。详细缺失边和输入
+哈希在 suite 的 `historical_arc3_arc4.json`；此项结论为不充分/负面，不得补造 ID。
+
+## 10. 当前限制和下一步
+
+- 正式 suite 只有 2/32 通过全部严格门，后端 inverted quad 仍是主要失败源；
+- 7/8 Ours 案例最终只含 mandatory arcs，当前数据对 optional 选择收益支撑不足；
+- final size solve 为图依赖的固定 5 次联合目标迭代，容量残差允许小幅回升；保证只适用
+  于第一次从 geometry base 开始的容量求解，不应跨不同 selection 比较残差；
+- 重三角化不变性未达到，geometry tracing/mandatory 稳定性仍需改进；
+- `model_tri2_test` 曾产生约 1422 条 hard edges，MIQ 超过 30 分钟，说明候选/mandatory
+  数量过大时仍有可扩展性问题；调试证据保留在
+  `/mnt/data2/trimesh2quad/research_runs/debug/2026-09-06_joint_pipeline_debug_b7f2`；
+- fallback 的单元测试和控制流已覆盖，但本轮真实运行没有触发，因此仍缺真实冲突
+  optional arc 的 fallback 成功案例；
+- 精确 Arc3/Arc4 身份映射缺失，需从历史生成过程恢复，而不是依据边重合猜测。
+
+下一步最值得做的是减少平滑区域被判为 mandatory 的 arcs，并在一个含多个可取舍
+optional/field arcs 的中型模型上冻结 Arc ID，单独验证 selection、容量和一次 fallback，
+而不是扩大 gsize 搜索或增加 MIQ trial。
+
+## 11. 服务器连接与安全边界
+
+```text
+host: 10.8.176.167
+port: 48888
+user: zym
+private key: C:\Users\lenovo\.ssh\neurcross_server_ed25519
+server root: /mnt/data2/trimesh2quad
+Python: /mnt/data2/trimesh2quad/.venv/bin/python
 ```
 
 PowerShell：
@@ -121,107 +311,6 @@ ssh -p 48888 `
   zym@10.8.176.167
 ```
 
-MobaXterm：
-
-1. 打开 `D:\Mobaxterm\MobaXterm\MobaXterm.exe`；
-2. 新建 SSH Session；
-3. Remote host=`10.8.176.167`，username=`zym`，port=`48888`；
-4. Advanced SSH settings 中启用 private key；
-5. 选择 `C:\Users\lenovo\.ssh\neurcross_server_ed25519`。
-
-直接打开连接标签：
-
-```powershell
-& 'D:\Mobaxterm\MobaXterm\MobaXterm.exe' -newtab `
-  'ssh -p 48888 -i /drives/c/Users/lenovo/.ssh/neurcross_server_ed25519 zym@10.8.176.167'
-```
-
-首次或主机密钥提示时核对：
-
-```text
-ED25519 SHA256:LRyYUCLHf8ffZMCggkPN04hZBeycmMgmLHDyos8xqU4
-```
-
-若提示无路由，先在 PowerShell 查看当前 WLAN 配置：
-
-```powershell
-Get-NetIPConfiguration
-Get-NetRoute -DestinationPrefix 10.8.176.167/32 -ErrorAction SilentlyContinue
-```
-
-需要临时路由时，在管理员 PowerShell 中使用当前实际接口和网关：
-
-```powershell
-New-NetRoute `
-  -DestinationPrefix '10.8.176.167/32' `
-  -InterfaceAlias '<当前 WLAN 接口名>' `
-  -NextHop '<当前 WLAN 网关>' `
-  -PolicyStore ActiveStore
-```
-
-不要复用历史记录中的 `172.16.x.x` 本地地址；网络切换后该地址可能已经变化。
-
-## 5. 新会话的起点
-
-登录后先确认环境，不做写操作：
-
-```bash
-cd /mnt/data2/trimesh2quad
-pwd
-nvidia-smi
-ps -eo pid,user,etime,pcpu,pmem,cmd | head
-git status --short --branch
-```
-
-最新 pipeline 的入口：
-
-```bash
-export PYTHONPATH=/path/to/feature-branch-checkout
-/mnt/data2/trimesh2quad/.venv/bin/python \
-  -m weak_layout_pipeline.pipeline.cli \
-  --mesh /mnt/data2/trimesh2quad/data/<model>.obj \
-  --field /path/to/<model>_cross_field.txt \
-  --geometry-preset permissive \
-  --miq /mnt/data2/trimesh2quad/weak_layout_pipeline/backend/run_weak_layout_miq \
-  --qex /mnt/data2/trimesh2quad/backend/src/backend/full_miq/run_qex_from_miq \
-  --out /mnt/data2/trimesh2quad/research_runs/<new-run-name>
-```
-
-不要向该命令提供旧 graph 或固定 gsize。输出目录必须预先不存在，所有尝试和失败
-证据都应保留。
-
-## 6. 已验证状态
-
-最新端到端烟雾测试：
-
-```text
-/mnt/data2/trimesh2quad/research_runs/2026-09-05_weak_layout_multimodel_regenerated/integration_branch_latest_model_tri_test_v2
-```
-
-该测试只输入 mesh 和 raw field：
-
-- permissive 模块重新生成 39 条稀疏结构弧；
-- 自动尝试 gsize `12、16、18、19、20`；
-- 自动选择 `gsize=19`；
-- 输出 320 个纯四边形面；
-- 闭合、连通、edge/vertex manifold；
-- scaled Jacobian P05=`0.940258`；
-- planarity P95=`0.000396`。
-
-最终文件：
-
-```text
-.../integration_branch_latest_model_tri_test_v2/final/quad.obj
-```
-
-验证记录：Structural Graph `132 passed`；weak-layout `18 passed, 3 skipped`。三个跳过
-项依赖外部 baseline/backend 实验环境，不是普通单元测试失败。
-
-## 7. 必须保持的约束
-
-- 不使用旧 complete/selected graph 冒充新模块输出；
-- 不把 MIQ/QEx return code 0 当作最终成功；
-- 不把更大 gsize/更多面数误写成算法质量提升；
-- 不覆盖已有实验目录；
-- 不修改或强推 `main`；
-- 不提交私钥、模型权重、数据集、编译产物或 `research_runs/`。
+服务器根目录的历史 `.git` 不完整。登录后先只读检查 `pwd`、`nvidia-smi`、`ps` 和
+`git status`。不要 reset/clean 服务器根目录，不要删除 `research_runs/`、大写历史目录
+`NeurCross/`、数据、权重、编译产物或其他用户实验。

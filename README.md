@@ -70,7 +70,9 @@ triangle OBJ + raw NeurCross F x 6 field
 一次。自动 gsize、三角色、local reconcile 与 fitting 均不在默认主路径。
 
 详细入口和输出结构见
-[`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)，完整实验记录见
+[`weak_layout_pipeline/README.md`](weak_layout_pipeline/README.md)，当前 joint 实现、验证和
+正式实验交接见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。旧 adaptive 三角色流程的历史
+报告仍保留在
 [`weak_layout_pipeline/docs/EXPERIMENT_REPORT_ZH.md`](weak_layout_pipeline/docs/EXPERIMENT_REPORT_ZH.md)。
 
 ## 服务器
