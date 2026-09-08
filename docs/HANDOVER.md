@@ -1,6 +1,24 @@
 # TriMesh2Quad 3D 新会话交接
 
-> 更新时间：2026-09-06（Asia/Shanghai）
+> 更新时间：2026-09-08（Asia/Shanghai）
+
+## 0. 仓库组织约定
+
+仓库根目录现在以 `README.md` 和 `docs/README.md` 为统一入口；架构、开发检查及三端
+同步规则分别收敛到 `docs/ARCHITECTURE.md`、`docs/DEVELOPMENT.md` 和
+`docs/OPERATIONS.md`。默认 joint 编排仍由 `pipeline/joint.py` 负责，但 backend 单次
+尝试和实验元数据已分别归入 `pipeline/attempts.py`、`pipeline/reporting.py`，算法行为和
+既有输出契约不变。
+
+本地唯一发布检出仍为：
+
+```text
+D:\NeurCross\.codex_publish\tirmesh2quad-3d
+```
+
+外层 `D:\NeurCross` 是含未提交训练修改及松散实验产物的旧 NeurCross 工作树，不得
+作为 monorepo 发布源，也不得为“整理目录”而执行 clean/reset。服务器同样只整理代码
+镜像和新增干净检出，不移动或删除 `data/`、`research_runs/`、环境、权重及历史目录。
 
 ## 1. 当前发布状态
 

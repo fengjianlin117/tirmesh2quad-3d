@@ -20,14 +20,13 @@ import numpy as np
 from weak_layout_pipeline.backend.runner import run_backend, sha256
 from weak_layout_pipeline.direction_field.adapter import load_direction_field
 from weak_layout_pipeline.pipeline.evaluate import evaluate_run
-from weak_layout_pipeline.pipeline.joint import (
-    JointConfig,
+from weak_layout_pipeline.pipeline.joint import JointConfig, run_joint_pipeline
+from weak_layout_pipeline.pipeline.reporting import (
     _append_experiment_index,
     _environment,
     _git_state,
     _input_record,
     _write_json,
-    run_joint_pipeline,
 )
 from weak_layout_pipeline.pipeline.mesh import load_obj, triangle_geometry
 from weak_layout_pipeline.structural_lines.selection import write_hard_edges

@@ -2,37 +2,39 @@
 
 from __future__ import annotations
 
-import csv
-import datetime as dt
 import json
 import math
-import os
-import platform
 import shlex
 import shutil
-import subprocess
 import sys
 import time
-import traceback
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-import scipy
 
-from weak_layout_pipeline.backend.runner import run_backend, sha256
+from weak_layout_pipeline.backend.runner import sha256
 from weak_layout_pipeline.direction_field.adapter import load_direction_field
-from weak_layout_pipeline.pipeline.evaluate import evaluate_run
+from weak_layout_pipeline.pipeline.attempts import (
+    _attempt_failure,
+    _run_attempt,
+)
 from weak_layout_pipeline.pipeline.generated import generate_structural_graph
 from weak_layout_pipeline.pipeline.mesh import load_obj, triangle_geometry
+from weak_layout_pipeline.pipeline.reporting import (
+    _append_experiment_index,
+    _environment,
+    _git_state,
+    _input_record,
+    _write_json,
+)
 from weak_layout_pipeline.size_field.constrained import solve_constrained_size_field
 from weak_layout_pipeline.structural_lines.evidence import compute_arc_evidence
 from weak_layout_pipeline.structural_lines.selection import (
     arc_utility,
     remove_fallback_arc,
     select_arcs,
-    write_hard_edges,
 )
 
 
@@ -66,83 +68,6 @@ class JointConfig:
             raise ValueError("invalid density constraints")
 
 
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(
-        json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _command_output(argv: list[str]) -> str | None:
-    try:
-        result = subprocess.run(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    first = result.stdout.strip().splitlines()
-    return first[0] if first else None
-
-
-def _git_state() -> dict[str, Any]:
-    root = Path(__file__).resolve().parents[2]
-
-    def git(*args: str) -> str:
-        result = subprocess.run(
-            ["git", "-C", str(root), *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-            text=True,
-        )
-        return result.stdout.strip()
-
-    status = git("status", "--short")
-    return {
-        "repository": str(root),
-        "commit": git("rev-parse", "HEAD"),
-        "branch": git("branch", "--show-current"),
-        "dirty": bool(status),
-        "status_short": status.splitlines(),
-    }
-
-
-def _environment() -> dict[str, Any]:
-    gpu = _command_output(
-        [
-            "nvidia-smi",
-            "--query-gpu=index,name,driver_version,memory.total",
-            "--format=csv,noheader",
-        ]
-    )
-    return {
-        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "python": sys.version,
-        "executable": sys.executable,
-        "platform": platform.platform(),
-        "processor": platform.processor(),
-        "cpu_count": os.cpu_count(),
-        "numpy": np.__version__,
-        "scipy": scipy.__version__,
-        "compiler": _command_output(["c++", "--version"]),
-        "gpu": gpu.splitlines() if gpu else [],
-    }
-
-
-def _input_record(path: str | Path) -> dict[str, Any]:
-    resolved = Path(path).resolve(strict=True)
-    return {
-        "path": str(resolved),
-        "sha256": sha256(resolved),
-        "bytes": resolved.stat().st_size,
-    }
-
-
 def _selection_with_latest_evidence(
     selection: Mapping[str, Any], evidence: Mapping[str, Any], config: JointConfig
 ) -> dict[str, Any]:
@@ -155,122 +80,6 @@ def _selection_with_latest_evidence(
         rows.append(row)
     result["selected_arcs"] = rows
     return result
-
-
-def _attempt_failure(
-    backend: Mapping[str, Any], evaluation: Mapping[str, Any] | None
-) -> list[str]:
-    if int(backend["miq"]["returncode"]) != 0:
-        return ["backend_miq"]
-    if backend["qex"].get("returncode") != 0:
-        return ["backend_qex"]
-    if evaluation is None:
-        return ["missing_evaluation"]
-    return list(evaluation.get("failure_categories", ()))
-
-
-def _run_attempt(
-    *,
-    name: str,
-    output: Path,
-    mesh_path: Path,
-    pd1_path: Path,
-    pd2_path: Path,
-    field: Any,
-    selection: Mapping[str, Any],
-    size_result: Mapping[str, Any],
-    h0: float,
-    gsize: float,
-    miq_executable: str | Path,
-    qex_executable: str | Path,
-    timeout_seconds: int,
-) -> dict[str, Any]:
-    hard_edges = output / "structural_graph" / f"{name}_hard_edges.txt"
-    write_hard_edges(hard_edges, selection)
-    backend_dir = output / "backend" / name
-    backend = run_backend(
-        mesh=mesh_path,
-        pd1=pd1_path,
-        pd2=pd2_path,
-        density=Path(str(size_result["directory"])) / "face_density.txt",
-        gsize=gsize,
-        output_dir=backend_dir,
-        miq_executable=miq_executable,
-        qex_executable=qex_executable,
-        hard_edges=hard_edges,
-        timeout_seconds=timeout_seconds,
-    )
-    evaluation = None
-    if backend["success"]:
-        try:
-            evaluation = evaluate_run(
-                mesh_path,
-                backend_dir / "quad.obj",
-                backend_dir,
-                field,
-                dict(selection),
-                np.asarray(size_result["rho"]),
-                np.asarray(size_result["size"]),
-                h0,
-                backend_dir / "evaluation.json",
-            )
-        except Exception as exc:  # Preserve malformed backend output as evidence.
-            evaluation = {
-                "schema_version": "weak-layout.evaluation-error.v1",
-                "success": False,
-                "failure_categories": ["evaluation_exception"],
-                "exception_type": type(exc).__name__,
-                "exception": str(exc),
-                "traceback": traceback.format_exc(),
-            }
-            _write_json(backend_dir / "evaluation.json", evaluation)
-    failures = _attempt_failure(backend, evaluation)
-    return {
-        "name": name,
-        "hard_edges": str(hard_edges.resolve()),
-        "backend": backend,
-        "evaluation": evaluation,
-        "failure_categories": failures,
-        "success": not failures,
-    }
-
-
-def _append_experiment_index(
-    output: Path,
-    *,
-    report: Mapping[str, Any],
-    git_state: Mapping[str, Any],
-    target_quads: int,
-) -> None:
-    if output.parent.name != "research_runs":
-        return
-    index = output.parent / "EXPERIMENT_INDEX.csv"
-    evaluation = report.get("evaluation") or {}
-    quality = evaluation.get("quality", {})
-    surface = evaluation.get("surface", {})
-    topology = evaluation.get("topology", {})
-    row = {
-        "run_id": output.name,
-        "model": Path(str(report["inputs"]["mesh"]["path"])).stem,
-        "method": report.get("method", "joint_graph_constrained_size"),
-        "target_quads": target_quads,
-        "selected_arcs": report["selection"]["selected_arc_count"],
-        "quad_count": topology.get("quad_count"),
-        "surface_p95_bbox": surface.get("symmetric_p95_bbox"),
-        "signed_scaled_jacobian_p05": quality.get("scaled_jacobian_p05"),
-        "planarity_p95": quality.get("planarity_p95"),
-        "success": report["success"],
-        "failure_category": ";".join(report.get("failure_categories", ())),
-        "output_dir": str(output.resolve()),
-        "commit": git_state.get("commit"),
-    }
-    columns = list(row)
-    exists = index.exists()
-    with index.open("a", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns)
-        if not exists:
-            writer.writeheader()
-        writer.writerow(row)
 
 
 def run_joint_pipeline(
