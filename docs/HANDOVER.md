@@ -20,6 +20,22 @@ D:\NeurCross\.codex_publish\tirmesh2quad-3d
 作为 monorepo 发布源，也不得为“整理目录”而执行 clean/reset。服务器同样只整理代码
 镜像和新增干净检出，不移动或删除 `data/`、`research_runs/`、环境、权重及历史目录。
 
+本轮代码与仓库结构整理提交为：
+
+```text
+922a91a9ac8f1ee61cc62bb38add35745c6561e2
+```
+
+服务器干净验证检出为：
+
+```text
+/mnt/data2/trimesh2quad/research_runs/source_checkouts/2026-09-08_repo_922a91a_bundle
+```
+
+该检出从仓库根目录统一运行三套测试，结果为 `199 passed, 3 skipped`；随后
+`compileall` 以及三个 shell 入口语法检查全部通过。唯一 warning 是 timm 的第三方
+导入弃用提示。
+
 ## 1. 当前发布状态
 
 ```text
