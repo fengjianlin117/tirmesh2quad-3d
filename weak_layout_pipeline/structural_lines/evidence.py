@@ -6,9 +6,10 @@ Every selected arc is ultimately exported as a hard edge.
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from weak_layout_pipeline.pipeline.mesh import (
     bbox_diagonal,
     canonical_edge,
     edge_topology,
+    face_neighbors,
     triangle_geometry,
 )
 
@@ -291,14 +293,101 @@ def _prepared_polyline_distance(
     return float(closest)
 
 
+def _face_geodesic_field(
+    mesh: Mesh,
+    neighbors: list[list[int]],
+    centers: np.ndarray,
+    source_faces: Sequence[int],
+    source_points: np.ndarray,
+) -> np.ndarray:
+    """Approximate geodesic distance from a set of faces to every face.
+
+    Multi-source Dijkstra over the **face dual graph** (step cost = centroid
+    distance), seeded with the off-surface offset from the arc's own points to
+    the face centroids. 这一步就是「曲面内在/近似测地」替掉欧氏距离的关键：
+    薄壳两侧在 3D 上贴得很近，但走曲面要绕过整片壳，测地距离会很大。
+    """
+
+    distance = np.full(mesh.face_count, math.inf)
+    heap: list[tuple[float, int]] = []
+    for face in source_faces:
+        offset = (
+            float(np.min(np.linalg.norm(source_points - centers[face], axis=1)))
+            if len(source_points)
+            else 0.0
+        )
+        if offset < distance[face]:
+            distance[face] = offset
+            heapq.heappush(heap, (offset, int(face)))
+    while heap:
+        current, face = heapq.heappop(heap)
+        if current > distance[face]:
+            continue
+        for neighbour in neighbors[face]:
+            step = float(np.linalg.norm(centers[face] - centers[neighbour]))
+            candidate = current + step
+            if candidate < distance[neighbour]:
+                distance[neighbour] = candidate
+                heapq.heappush(heap, (candidate, neighbour))
+    return distance
+
+
+def _geodesic_arc_distance(
+    mesh: Mesh,
+    neighbors: list[list[int]],
+    centers: np.ndarray,
+    left_faces: Sequence[int],
+    left_points: np.ndarray,
+    right_faces: Sequence[int],
+    right_points: np.ndarray,
+) -> float:
+    """Approximate geodesic distance between two arcs, via their incident faces.
+
+    取「左侧弧的面场到右侧弧的面」与「右侧到左侧」两个方向的最小值，
+    再加上各自弧到目标面的偏移——与欧氏版一样给出一个对称的下界估计。
+    """
+
+    if not left_faces or not right_faces:
+        return math.inf
+    left_field = _face_geodesic_field(mesh, neighbors, centers, left_faces, left_points)
+    right_field = _face_geodesic_field(mesh, neighbors, centers, right_faces, right_points)
+    best = math.inf
+    for face in right_faces:
+        if not math.isfinite(left_field[face]):
+            continue
+        offset = (
+            float(np.min(np.linalg.norm(right_points - centers[face], axis=1)))
+            if len(right_points)
+            else 0.0
+        )
+        best = min(best, left_field[face] + offset)
+    for face in left_faces:
+        if not math.isfinite(right_field[face]):
+            continue
+        offset = (
+            float(np.min(np.linalg.norm(left_points - centers[face], axis=1)))
+            if len(left_points)
+            else 0.0
+        )
+        best = min(best, right_field[face] + offset)
+    return float(best)
+
+
 def corridor_conflicts(
     mesh: Mesh,
     rows: list[dict[str, Any]],
     size: np.ndarray,
     *,
     minimum_capacity: float = 2.0,
+    metric: str = "geodesic",
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return close, disjoint arc pairs whose corridor cannot fit two cells."""
+    """Return close, disjoint arc pairs whose corridor cannot fit two cells.
+
+    ``metric="geodesic"``（默认）用**曲面内在/近似测地**距离替掉三维欧氏距离，
+    避免薄壳两侧的误判——两面在 3D 上贴得很近，但走曲面要绕过整片壳。
+    欧氏 bbox 预筛保留：测地距离恒 ≥ 欧氏距离，所以预筛只可能**多召回**、
+    不会漏掉真正的冲突。
+    """
 
     incidents, _ = edge_topology(mesh)
     faces = {
@@ -307,6 +396,11 @@ def corridor_conflicts(
     }
     geometry = {row["arc_id"]: _polyline_geometry(mesh, row["arc"]) for row in rows}
     vertices = {row["arc_id"]: set(arc_vertices(row["arc"])) for row in rows}
+    # 测地口径：面偶图邻接 + 面心，供 _geodesic_arc_distance 使用。
+    use_geodesic = metric == "geodesic"
+    if use_geodesic:
+        neighbors = face_neighbors(mesh)
+        _, _, centers = triangle_geometry(mesh)
     result: dict[str, list[dict[str, Any]]] = {row["arc_id"]: [] for row in rows}
     for left_index, left in enumerate(rows):
         left_vertices = vertices[left["arc_id"]]
@@ -330,7 +424,14 @@ def corridor_conflicts(
             )
             if float(np.linalg.norm(bbox_gap)) >= minimum_capacity * local_size:
                 continue
-            distance = _prepared_polyline_distance(left_geometry, right_geometry)
+            if use_geodesic:
+                distance = _geodesic_arc_distance(
+                    mesh, neighbors, centers,
+                    faces[left["arc_id"]], left_geometry[2],
+                    faces[right["arc_id"]], right_geometry[2],
+                )
+            else:
+                distance = _prepared_polyline_distance(left_geometry, right_geometry)
             capacity = distance / max(local_size, 1.0e-30)
             if not math.isfinite(capacity) or capacity >= minimum_capacity:
                 continue
