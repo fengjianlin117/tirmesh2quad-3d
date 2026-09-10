@@ -1,4 +1,4 @@
-"""``miq-safe-coarse-layout`` 方法：macro-arc 候选 + 解析 probe + 保守准入。
+"""``miq-safe-coarse-layout`` 方法：macro-arc 候选 + oracle 试跑准入。
 
 这是待办 §阶段5 的入口雏形，但它承载阶段 1 与阶段 3 的机制。**它不替换旧的
 Joint Pipeline**（待办 §阶段0 要求「保留当前 Joint Pipeline，增加新 method/mode，
@@ -9,21 +9,27 @@ Joint Pipeline**（待办 §阶段0 要求「保留当前 Joint Pipeline，增�
 
 ```text
 atomic graph (sparse)
-  -> macro_candidates.aggregate_macro_arcs        # 阶段1：合并成宏观结构线
-  -> compute_arc_evidence                         # 复用现有证据（priority/utility/state）
-  -> run_miq_probe (baseline, --solve)            # 拿 x0 / H / A0 / c0
-  -> run_miq_probe (每个 macro 弧一次，不带 --solve)  # 拿该弧的 hard-feature 约束行
-  -> admission.admit                              # 阶段3：顺序保守准入
+  -> macro_candidates.aggregate_macro_arcs         # 阶段1：合并成宏观结构线
+  -> compute_arc_evidence                          # 复用现有 priority/utility/state
+  -> 对每个候选集合跑一次真实 MIQ+QEx 试跑          # 判据：quad 质量层
+  -> admission.admit_oracle                        # 阶段3：顺序保守准入
   -> selection dict（与 select_arcs 同形，可直接喂给现有后端/评估）
 ```
 
-阶段 2 已核实：不同候选 dump 的 baseline 约束行 / ``Fcut`` / ``Vcut`` / 系统尺寸
-逐位相同，所以可以跨 dump 叠加约束行——**每个候选只需一次 probe**，准入是 O(N)。
+**为什么判据是 oracle 而不是解析**：判据探索（`research_runs/pilot/判据探索.md`）
+实测表明失败**不在 UV 层**——`quality.scaled_jacobian_min` 是四边形网格在 3D 下的
+几何形状指标（反向/蝴蝶结 quad），而这些失败案例的 UV 参数化是干净的。因此基于 UV
+的解析判据（ρ、修正端点退化、near-zero UV、mismatch 环闭合）全都看不见它，
+只有「真实试跑 + quad 质量层相对退化」能对准真实求解器。代价是 **O(N) 次 MIQ+QEx**。
+
+解析路径仍保留在 :mod:`weak_layout_pipeline.structural_lines.admission` 的 ``admit``
+与 :mod:`weak_layout_pipeline.structural_lines.miq_certificate`，供消融对照调用。
 """
 
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
@@ -36,10 +42,8 @@ from weak_layout_pipeline.backend.runner import sha256
 from weak_layout_pipeline.pipeline.mesh import Mesh
 from weak_layout_pipeline.structural_lines.admission import (
     AdmissionConfig,
-    Candidate,
-    ProbeDump,
-    admit,
-    assert_pool_compatible,
+    OracleAdmissionConfig,
+    admit_oracle,
     detect_cycles,
 )
 from weak_layout_pipeline.structural_lines.evidence import (
@@ -72,6 +76,9 @@ class MiqSafeConfig:
 
     macro: MacroConfig = dataclass_field(default_factory=MacroConfig)
     admission: AdmissionConfig = dataclass_field(default_factory=AdmissionConfig)
+    oracle_admission: OracleAdmissionConfig = dataclass_field(
+        default_factory=OracleAdmissionConfig
+    )
     utility: UtilityWeights = dataclass_field(default_factory=UtilityWeights)
     uniform_density_value: float = 1.0
 
@@ -146,6 +153,55 @@ def make_probe_runner(
     return run_probe
 
 
+def _executable_record(path: str | Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    resolved = Path(path)
+    if not resolved.is_file():
+        return {"path": str(resolved), "missing": True}
+    return {"path": str(resolved.resolve()), "sha256": sha256(resolved)}
+
+
+def _trial_record(attempt: Mapping[str, Any]) -> dict[str, Any]:
+    """Quad-level quality of one real MIQ+QEx attempt."""
+
+    evaluation = attempt.get("evaluation") or {}
+    quality = evaluation.get("quality") or {}
+    return {
+        "miq_returncode": attempt["backend"]["miq"]["returncode"],
+        "qex_returncode": attempt["backend"]["qex"].get("returncode"),
+        "scaled_jacobian_min": quality.get("scaled_jacobian_min"),
+        "scaled_jacobian_p05": quality.get("scaled_jacobian_p05"),
+        "planarity_p95": quality.get("planarity_p95"),
+        "failure_categories": list(evaluation.get("failure_categories", ())),
+    }
+
+
+def _oracle_selection(arc_ids: Sequence[str], arc_edges: Mapping[str, Sequence]) -> dict:
+    hard = sorted(
+        {(int(e[0]), int(e[1])) for a in arc_ids for e in arc_edges.get(a, ())}
+    )
+    return {
+        "schema_version": "weak-layout.arc-selection.v2",
+        "stage": "miq_safe_oracle_trial",
+        "whole_arc_only": True,
+        "backend_semantics": "trial arcs are hard features",
+        "selected_arc_count": len(arc_ids),
+        "selected_arc_ids": list(arc_ids),
+        "selected_arcs": [
+            {
+                "arc": {"arc_id": a,
+                        "mesh_edges": [list(e) for e in arc_edges.get(a, ())]},
+                "state": "optional",
+            }
+            for a in arc_ids
+        ],
+        "hard_edges": [list(e) for e in hard],
+        "rejected": [],
+        "warnings": [],
+    }
+
+
 def select_miq_safe_arcs(
     *,
     mesh: Mesh,
@@ -155,8 +211,10 @@ def select_miq_safe_arcs(
     pd1_path: Path,
     pd2_path: Path,
     gsize: float,
-    probe_executable: str | Path,
     work_dir: Path,
+    h0: float,
+    miq_executable: str | Path | None = None,
+    qex_executable: str | Path | None = None,
     config: MiqSafeConfig | None = None,
     timeout_seconds: int = 900,
 ) -> dict[str, Any]:
@@ -192,75 +250,89 @@ def select_miq_safe_arcs(
         for row in evidence.get("arcs", ())
     }
 
-    # --- 阶段2/3：probe + 保守准入 --------------------------------------------
-    density = work / "uniform_density.txt"
+    # --- 阶段2/3：准入 --------------------------------------------------------
+    # run_backend 固定读 <size_result.directory>/face_density.txt，所以放进独立目录。
+    uniform_dir = work / "uniform_density"
+    uniform_dir.mkdir(parents=True, exist_ok=True)
+    density = uniform_dir / "face_density.txt"
     _write_density(density, mesh.face_count, settings.uniform_density_value)
-    dump_dir = work / "probe_dumps"
-    dump_dir.mkdir(parents=True, exist_ok=True)
-
-    baseline = _run_probe(
-        probe=probe_executable, mesh_path=mesh_path, pd1=pd1_path, pd2=pd2_path,
-        density=density, prefix=dump_dir / "base", gsize=gsize,
-        hard_edges=None, solve=True, timeout=timeout_seconds,
-    )
-    if baseline["returncode"] != 0:
-        raise RuntimeError(f"baseline probe failed: {baseline['stderr']}")
-
-    candidates: list[Candidate] = []
     probe_calls: list[dict[str, Any]] = []
-    for row in macro_graph.get("arcs", ()):
-        identifier = str(row["arc_id"])
-        edges = arc_edges(row)
-        if not edges:
-            continue
-        hard_edges = work / "probe_hard_edges" / f"{identifier}.txt"
-        _write_hard_edges(hard_edges, edges)
-        dump = _run_probe(
-            probe=probe_executable, mesh_path=mesh_path, pd1=pd1_path, pd2=pd2_path,
-            density=density, prefix=dump_dir / identifier, gsize=gsize,
-            hard_edges=hard_edges, solve=False, timeout=timeout_seconds,
-        )
-        probe_calls.append({"arc_id": identifier, "returncode": dump["returncode"]})
-        if dump["returncode"] != 0:
-            continue
-        size_path = dump_dir / f"{identifier}_sizes.tsv"
-        if not size_path.is_file():
-            continue
-        d = ProbeDump(dump_dir / identifier)
-        n_base = d.baseline_constraint_rows
-        meta = ranking.get(identifier, {"priority": 0.0, "utility": 0.0})
-        candidates.append(
-            Candidate(
-                arc_id=identifier,
-                rows=d.A[n_base:],
-                rhs=np.asarray(d.c[n_base:], dtype=float),
-                priority=float(meta["priority"]),
-                utility=float(meta["utility"]),
-                mesh_edges=list(edges),
-            )
-        )
 
-    base_dump = ProbeDump(dump_dir / "base")
-    compatible = bool(candidates)
-    compatibility_error = ""
-    if compatible:
-        try:
-            assert_pool_compatible(base_dump, candidates)
-        except ValueError as exc:
-            compatible = False
-            compatibility_error = str(exc)
+    arc_edges_by_id = {
+        str(row["arc_id"]): arc_edges(row) for row in macro_graph.get("arcs", ())
+    }
+    ranked_ids = [
+        str(row["arc_id"])
+        for row in sorted(
+            evidence.get("arcs", ()),
+            key=lambda r: (
+                -float(r.get("priority", 0.0)),
+                -float(ranking.get(str(r["arc_id"]), {}).get("utility", 0.0)),
+                str(r["arc_id"]),
+            ),
+        )
+        if str(row["arc_id"]) in arc_edges_by_id
+    ]
 
-    if compatible:
-        admission = admit(base_dump, candidates, config=settings.admission)
-    else:
-        admission = {
-            "schema_version": "weak-layout.arc-admission.v1",
-            "selected_arc_ids": [],
-            "selected_count": 0,
-            "rejected": [],
-            "sequence": [],
-            "skipped_reason": compatibility_error or "no probed candidates",
+    # 判据探索（research_runs/pilot/判据探索.md）证明基于 UV 的解析判据全部失效
+    # ——失败在 quad 层不在 UV 层；有效判据是对每个候选集合跑一次真实 MIQ+QEx，
+    # 用 quad 质量指标相对成功 baseline 判退化。解析路径仍可在
+    # ``structural_lines/admission.py::admit`` 中单独调用（消融对照用）。
+    from weak_layout_pipeline.pipeline.attempts import run_attempt
+
+    if miq_executable is None or qex_executable is None:
+        raise ValueError("miq-safe-coarse-layout requires miq and qex executables")
+    if h0 is None or not math.isfinite(h0) or h0 <= 0.0:
+        raise ValueError("miq-safe-coarse-layout requires a positive finite h0")
+
+    trial_dir = work / "oracle_trials"
+    trial_dir.mkdir(parents=True, exist_ok=True)
+
+    def _common() -> dict[str, Any]:
+        rho = np.full(mesh.face_count, settings.uniform_density_value)
+        return {
+            "mesh_path": Path(mesh_path),
+            "pd1_path": Path(pd1_path),
+            "pd2_path": Path(pd2_path),
+            "field": field,
+            "size_result": {"directory": uniform_dir, "rho": rho, "size": rho * h0},
+            "h0": h0,
+            "gsize": float(gsize),
+            "miq_executable": miq_executable,
+            "qex_executable": qex_executable,
+            "timeout_seconds": timeout_seconds,
         }
+
+    counter = {"n": 0}
+
+    def run_trial(arc_ids: Sequence[str]) -> dict[str, Any]:
+        counter["n"] += 1
+        attempt = run_attempt(
+            name=f"oracle_{counter['n']:03d}",
+            output=trial_dir,
+            selection=_oracle_selection(arc_ids, arc_edges_by_id),
+            **_common(),
+        )
+        record = _trial_record(attempt)
+        probe_calls.append(
+            {"trial": counter["n"], "arcs": list(arc_ids),
+             "scaled_jacobian_min": record["scaled_jacobian_min"]}
+        )
+        return record
+
+    baseline_trial = run_trial([])
+    admission = admit_oracle(
+        ranked_arc_ids=ranked_ids,
+        arc_edges=arc_edges_by_id,
+        baseline_trial=baseline_trial,
+        run_trial=run_trial,
+        config=settings.oracle_admission,
+    )
+    audit_extra = {
+        "criterion": "oracle",
+        "baseline_trial": baseline_trial,
+        "oracle_trials": len(probe_calls),
+    }
 
     admitted = set(admission.get("selected_arc_ids", ()))
     by_id = {str(row["arc_id"]): row for row in evidence.get("arcs", ())}
@@ -302,18 +374,14 @@ def select_miq_safe_arcs(
     }
     audit = {
         "schema_version": "weak-layout.miq-safe-selection.v1",
+        **audit_extra,
         "macro": {k: v for k, v in macro_graph.items() if k != "arcs"},
-        "probe_calls": probe_calls,
-        "baseline_probe_stdout": baseline["stdout"][-2000:],
-        "candidates_probed": len(candidates),
-        "pool_compatible": compatible,
-        "pool_compatibility_error": compatibility_error,
+        "ranked_arc_ids": ranked_ids,
+        "trials": probe_calls,
         "admission": admission,
         "selected_arc_ids": selection["selected_arc_ids"],
-        "probe_executable": {
-            "path": str(Path(probe_executable).resolve()),
-            "sha256": sha256(probe_executable),
-        },
+        "miq_executable": _executable_record(miq_executable),
+        "qex_executable": _executable_record(qex_executable),
     }
     (work / "miq_safe_selection.json").write_text(
         json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8"

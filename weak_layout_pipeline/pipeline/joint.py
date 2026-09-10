@@ -227,8 +227,10 @@ def run_joint_pipeline(
             pd1_path=pd1_path,
             pd2_path=pd2_path,
             gsize=backend_gsize,
-            probe_executable=probe_executable,
             work_dir=output / "miq_safe",
+            h0=h0,
+            miq_executable=miq_executable,
+            qex_executable=qex_executable,
             config=miq_safe_config,
             timeout_seconds=timeout_seconds,
         )
