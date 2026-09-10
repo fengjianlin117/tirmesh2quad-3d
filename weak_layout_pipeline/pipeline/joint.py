@@ -36,6 +36,7 @@ from weak_layout_pipeline.pipeline.miq_safe import (
     select_miq_safe_arcs,
 )
 from weak_layout_pipeline.size_field.reconciled import reconcile_size_field
+from weak_layout_pipeline.structural_lines.admission import OracleAdmissionConfig
 from weak_layout_pipeline.structural_lines.evidence import compute_arc_evidence
 from weak_layout_pipeline.structural_lines.selection import (
     arc_utility,
@@ -384,8 +385,74 @@ def run_joint_pipeline(
     actual_size = final_size
     fallback: dict[str, Any] = {"triggered": False, "removed_arc_id": None}
 
-    if not primary["success"]:
-        fallback_selection, removed = remove_fallback_arc(final_selection)
+    if method == "miq-safe-coarse-layout":
+        # fallback 触发口径必须与准入判据一致：**相对成功 baseline 退化**，
+        # 而不是「全门是否通过」——baseline 自身在 model4 上就挂 surface/quality，
+        # 用绝对门集会让回滚必然误触发（实测 primary 已优于 baseline 时仍被回滚）。
+        # 回滚对象也按论文取「**最后接受的那条**」，而不是最低 utility 的冲突弧。
+        baseline_trial = miq_safe_initial["audit"]["baseline_trial"]
+        guard_name = "scaled_jacobian_min"
+        margin = (
+            miq_safe_config.oracle_admission.min_margin
+            if miq_safe_config is not None
+            else OracleAdmissionConfig().min_margin
+        )
+        primary_quality = (primary.get("evaluation") or {}).get("quality") or {}
+        primary_value = primary_quality.get(guard_name)
+        baseline_value = baseline_trial.get(guard_name)
+        backend_ok = (
+            int(primary["backend"]["miq"]["returncode"]) == 0
+            and primary["backend"]["qex"].get("returncode") == 0
+        )
+        regressed = (not backend_ok) or (
+            primary_value is not None
+            and baseline_value is not None
+            and float(primary_value) < float(baseline_value) - float(margin)
+        )
+        fallback["criterion"] = {
+            "guard": guard_name,
+            "baseline": baseline_value,
+            "primary": primary_value,
+            "margin": margin,
+            "regressed": bool(regressed),
+        }
+        trigger = regressed
+        removed = None
+        fallback_selection = final_selection
+        if trigger:
+            admitted = list(miq_safe_initial["admission"]["selected_arc_ids"])
+            if admitted:
+                removed = admitted[-1]
+                keep = set(admitted[:-1])
+                fallback_selection = dict(final_selection)
+                kept_rows = [
+                    row for row in final_selection.get("selected_arcs", ())
+                    if str(row["arc_id"]) in keep
+                ]
+                hard = sorted(
+                    {
+                        (int(e[0]), int(e[1]))
+                        for row in kept_rows
+                        for e in row["arc"].get("mesh_edges", ())
+                    }
+                )
+                fallback_selection.update(
+                    {
+                        "stage": "fallback",
+                        "selected_arcs": kept_rows,
+                        "selected_arc_ids": [str(r["arc_id"]) for r in kept_rows],
+                        "selected_arc_count": len(kept_rows),
+                        "hard_edges": [list(e) for e in hard],
+                    }
+                )
+    else:
+        trigger = not primary["success"]
+        removed = None
+        fallback_selection = final_selection
+        if trigger:
+            fallback_selection, removed = remove_fallback_arc(final_selection)
+
+    if trigger:
         if removed is not None:
             fallback["triggered"] = True
             fallback["removed_arc_id"] = removed
