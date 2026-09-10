@@ -23,6 +23,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--miq", required=True)
     parser.add_argument("--qex", required=True)
     parser.add_argument("--joint-config")
+    parser.add_argument(
+        "--method",
+        choices=("joint", "miq-safe-coarse-layout"),
+        default="joint",
+        help="joint = 现有两遍选择（默认，行为不变）；"
+             "miq-safe-coarse-layout = macro-arc 聚合 + 解析 probe + 保守准入",
+    )
+    parser.add_argument(
+        "--probe",
+        help="run_miq_probe 可执行文件；--method miq-safe-coarse-layout 时必填",
+    )
     parser.add_argument("--timeout", type=int, default=7200)
     legacy = parser.add_argument_group("legacy and ablation options")
     legacy.add_argument("--legacy-auto-gsize", action="store_true")
@@ -89,6 +100,8 @@ def main() -> int:
                 gsize=args.gsize,
                 config=joint_config,
                 timeout_seconds=args.timeout,
+                method=args.method,
+                probe_executable=args.probe,
             )
         print(json.dumps({"output": str(Path(args.out).resolve()), "success": result["success"], "final": result["final"]}, indent=2))
         return 0 if result["success"] else 4

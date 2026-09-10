@@ -30,6 +30,7 @@ from weak_layout_pipeline.pipeline.reporting import (
     _write_json,
 )
 from weak_layout_pipeline.size_field.constrained import solve_constrained_size_field
+from weak_layout_pipeline.pipeline.miq_safe import MiqSafeConfig, select_miq_safe_arcs
 from weak_layout_pipeline.structural_lines.evidence import compute_arc_evidence
 from weak_layout_pipeline.structural_lines.selection import (
     arc_utility,
@@ -94,8 +95,22 @@ def run_joint_pipeline(
     config: JointConfig | None = None,
     timeout_seconds: int = 7200,
     command_line: list[str] | None = None,
+    method: str = "joint",
+    probe_executable: str | Path | None = None,
+    miq_safe_config: "MiqSafeConfig | None" = None,
 ) -> dict[str, Any]:
-    """Run the fixed two-pass method and at most one conservative fallback."""
+    """Run the fixed two-pass method and at most one conservative fallback.
+
+    待办 §阶段0 要求「保留当前 Joint Pipeline，增加新 method/mode，不直接覆盖旧算法」。
+    默认 ``method="joint"`` 与改动前逐位一致；``method="miq-safe-coarse-layout"``
+    时两次选择都改走 macro-arc 聚合 + 解析 probe + 保守准入
+    （:mod:`weak_layout_pipeline.pipeline.miq_safe`）。
+    """
+
+    if method not in ("joint", "miq-safe-coarse-layout"):
+        raise ValueError(f"unknown method: {method}")
+    if method == "miq-safe-coarse-layout" and probe_executable is None:
+        raise ValueError("method miq-safe-coarse-layout requires probe_executable")
 
     if (target_quads is None) == (gsize is None):
         raise ValueError("provide exactly one of target_quads or gsize")
@@ -195,8 +210,29 @@ def run_joint_pipeline(
     lifecycle.append(f"generated {len(graph.get('arcs', []))} whole-arc candidates")
 
     started = time.perf_counter()
+    selection_graph: Mapping[str, Any] = graph
     evidence_initial = compute_arc_evidence(mesh, field, graph)
-    initial_selection = select_arcs(mesh, evidence_initial, chosen, stage="initial")
+    if method == "miq-safe-coarse-layout":
+        # 阶段1（macro-arc 聚合）+ 阶段2/3（probe + 保守准入）
+        miq_safe_initial = select_miq_safe_arcs(
+            mesh=mesh,
+            field=field,
+            graph=graph,
+            mesh_path=mesh_file,
+            pd1_path=pd1_path,
+            pd2_path=pd2_path,
+            gsize=backend_gsize,
+            probe_executable=probe_executable,
+            work_dir=output / "miq_safe",
+            config=miq_safe_config,
+            timeout_seconds=timeout_seconds,
+        )
+        initial_selection = miq_safe_initial["selection"]
+        # 后续所有证据都必须在 macro 弧上算，否则 arc_id 对不上
+        selection_graph = miq_safe_initial["macro_graph"]
+        _write_json(output / "miq_safe_audit.json", miq_safe_initial["audit"])
+    else:
+        initial_selection = select_arcs(mesh, evidence_initial, chosen, stage="initial")
     _write_json(output / "initial_selection.json", initial_selection)
     timing["initial_selection"] = time.perf_counter() - started
 
@@ -216,14 +252,19 @@ def run_joint_pipeline(
     evidence_realizable = compute_arc_evidence(
         mesh,
         field,
-        graph,
+        selection_graph,
         rho=initial_size["rho"],
         size=initial_size["size"],
         h0=h0,
     )
-    final_selection = select_arcs(
-        mesh, evidence_realizable, chosen, stage="realizability_update"
-    )
+    if method == "miq-safe-coarse-layout":
+        # 准入证书已经承担了可实现性判定；这里不再用尺寸场证据重选，
+        # 以保持「准入后的集合就是最终集合」这一可审计语义。
+        final_selection = initial_selection
+    else:
+        final_selection = select_arcs(
+            mesh, evidence_realizable, chosen, stage="realizability_update"
+        )
     timing["final_selection"] = time.perf_counter() - started
 
     started = time.perf_counter()
@@ -241,7 +282,7 @@ def run_joint_pipeline(
     evidence_final = compute_arc_evidence(
         mesh,
         field,
-        graph,
+        selection_graph,
         rho=final_size["rho"],
         size=final_size["size"],
         h0=h0,
