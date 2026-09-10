@@ -142,14 +142,15 @@ class ProbeDump:
         return np.asarray(x[:n_cont]).reshape(-1, 2)
 
 
-def minimal_correction(
-    base: ProbeDump, candidate: ProbeDump, *, z_label: float = 0.0
+def correction_with_rows(
+    base: ProbeDump, a_new: sp.csr_matrix, c_new: np.ndarray
 ) -> dict[str, Any]:
-    """Solve Eq. (4): minimum-energy continuous correction at frozen integers.
+    """Solve Eq. (4) for an arbitrary set of added hard-feature rows.
 
-    The baseline integer class is frozen by *construction*: the candidate's
-    baseline-constraint rows are identical to the baseline run's, and we require
-    ``A0 Δx = 0``. Only the newly added arc rows carry the integer label.
+    Verified precondition (2026-09-10): across every candidate probe dump the
+    baseline constraint rows, ``Fcut``, ``Vcut`` and all system sizes are
+    bit-identical, so rows from different candidates can be stacked directly.
+    That makes sequential admission O(N) probe runs instead of O(N^2).
     """
 
     if base.X is None:
@@ -165,15 +166,13 @@ def minimal_correction(
     # baseline constraints are satisfied by x0; require A0 Δx = 0
     base_residual = float(np.abs(a0 @ x0 - c0).max())
 
-    a_new = candidate.A[n_base_rows:]
-    c_new = candidate.c[n_base_rows:]
+    a_new = sp.csr_matrix(a_new)
+    c_new = np.asarray(c_new, dtype=float).reshape(-1)
     if a_new.shape[0] == 0:
-        raise ValueError("candidate has no new hard-feature rows")
+        raise ValueError("no hard-feature rows were supplied")
 
     c_matrix = sp.vstack((a0, a_new), format="csr")
-    d = np.concatenate(
-        (np.zeros(a0.shape[0]), c_new - a_new @ x0)
-    )
+    d = np.concatenate((np.zeros(a0.shape[0]), c_new - a_new @ x0))
 
     # KKT: [[H, C^T], [C, 0]] [dx; lambda] = [0; d]
     # A **closed** arc yields constraint rows that sum to zero around the loop
@@ -205,8 +204,26 @@ def minimal_correction(
         "kkt_stationarity_residual": float(np.abs(stationarity).max()),
         "baseline_rhs_norm": float(np.linalg.norm(f_full)),
         "new_constraint_rows": int(a_new.shape[0]),
-        "integer_labels": {"z": float(z_label)},
+        "baseline_energy": float(0.5 * x0 @ (h_full @ x0)),
     }
+
+
+def minimal_correction(
+    base: ProbeDump, candidate: ProbeDump, *, z_label: float = 0.0
+) -> dict[str, Any]:
+    """Solve Eq. (4) for one candidate dump's own hard-feature rows.
+
+    The baseline integer class is frozen by *construction*: the candidate's
+    baseline-constraint rows are identical to the baseline run's, and we require
+    ``A0 Δx = 0``. Only the newly added arc rows carry the integer label.
+    """
+
+    n_base_rows = base.baseline_constraint_rows
+    result = correction_with_rows(
+        base, candidate.A[n_base_rows:], candidate.c[n_base_rows:]
+    )
+    result["integer_labels"] = {"z": float(z_label)}
+    return result
 
 
 def face_jacobians(
