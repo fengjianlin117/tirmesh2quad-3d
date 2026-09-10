@@ -118,9 +118,39 @@ def _persistence_value(arc: Mapping[str, Any], nested: Mapping[str, Any]) -> flo
     return float(np.clip(float(raw), 0.0, 1.0))
 
 
+def auto_sharp_origin(arc: Mapping[str, Any]) -> str:
+    """Origin tag of an auto-detected sharp structure, empty when absent.
+
+    Upstream tracing tags geometry arcs that are long, sharp and stable across
+    presets with ``hard_mandatory``. 待办 §4.2: such arcs are geometrically real
+    but that says nothing about MIQ compatibility, so they must **not** be
+    undeletable — they become high-priority *optional* candidates instead.
+    """
+
+    raw_evidence = arc.get("evidence")
+    evidence: Mapping[str, Any] = (
+        raw_evidence if isinstance(raw_evidence, Mapping) else {}
+    )
+    origin = str(evidence.get("mandatory_origin") or "").strip()
+    if not origin:
+        return ""
+    lowered = origin.lower()
+    if "user" in lowered:
+        return ""
+    return origin
+
+
 def _mandatory_reasons(
     arc: Mapping[str, Any], geometry: Mapping[str, Any]
 ) -> list[str]:
+    """Only user-specified constraints and open boundaries are undeletable.
+
+    自动 sharp 弧（``mandatory_origin = sustained_sharp_and_cross_preset_stable``）
+    不再进入这里——它们由 :func:`auto_sharp_origin` 标记为高优先级 optional，
+    并接受后端安全检查。实测 model4 的 32 条 / model_tri 的 64 条
+    ``hard_mandatory`` 弧**全部**来自自动 sharp 检测，没有一条是用户显式约束。
+    """
+
     reasons: list[str] = []
     constraint = str(arc.get("constraint", "")).lower()
     raw_evidence = arc.get("evidence")
@@ -130,8 +160,6 @@ def _mandatory_reasons(
     origin = str(evidence.get("mandatory_origin") or "").lower()
     if "user" in constraint or "user" in origin:
         reasons.append("user_specified_boundary")
-    elif "mandatory" in constraint:
-        reasons.append(origin or "explicit_mandatory_constraint")
     if bool(geometry.get("open_boundary")):
         reasons.append("open_boundary")
     return sorted(set(reasons))
@@ -367,10 +395,15 @@ def compute_arc_evidence(
         mean_degrees = field_row.get("mean_degrees")
         field_error = 1.0 if mean_degrees is None else float(mean_degrees) / 45.0
         mandatory_reasons = _mandatory_reasons(arc, geometry)
+        sharp_origin = auto_sharp_origin(arc)
         row: dict[str, Any] = {
             "arc_id": identifier,
             "state": "mandatory" if mandatory_reasons else "optional",
             "mandatory_reasons": mandatory_reasons,
+            # 自动 sharp 弧：高优先级 optional，先于普通 optional 被考虑，
+            # 但仍然要过后端安全检查（不再绕过兼容性拒绝逻辑）。
+            "auto_sharp_origin": sharp_origin,
+            "priority": 1.0 if sharp_origin else 0.0,
             "source": str(arc.get("source", "unknown")),
             "arc": arc,
             "geometry": {

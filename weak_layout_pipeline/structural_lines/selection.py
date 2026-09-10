@@ -96,9 +96,15 @@ def select_arcs(
         (row for row in rows if row["state"] == "mandatory"),
         key=lambda row: row["arc_id"],
     )
+    # 待办 §4.2：自动 sharp 弧不再是 mandatory，而是**高优先级 optional**——
+    # 先于普通 optional 被考虑，但仍然要过下面全部拓扑/容量门，不能绕过兼容性拒绝。
     optional = sorted(
         (row for row in rows if row["state"] != "mandatory"),
-        key=lambda row: (-float(row["utility"]), row["arc_id"]),
+        key=lambda row: (
+            -float(row.get("priority", 0.0)),
+            -float(row["utility"]),
+            row["arc_id"],
+        ),
     )
     mesh_edge_count = len(edge_topology(mesh)[0])
     edge_budget = max(16, int(MAX_EDGE_FRACTION * mesh_edge_count))
