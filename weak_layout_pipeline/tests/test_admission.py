@@ -229,3 +229,114 @@ class TestCycleDetection:
             {"arc_id": "b", "mesh_edges": [[1, 2]]},
         ]
         assert detect_cycles(arcs) == []
+
+
+# --- oracle 模式（真实 MIQ+QEx 试跑 + quad 质量层判定）------------------------
+
+
+from weak_layout_pipeline.structural_lines.admission import (  # noqa: E402
+    OracleAdmissionConfig,
+    admit_oracle,
+)
+
+
+def _baseline_trial(sj: float = -0.03) -> dict:
+    return {
+        "miq_returncode": 0, "qex_returncode": 0,
+        "scaled_jacobian_min": sj, "planarity_p95": 0.29,
+    }
+
+
+class TestOracleAdmission:
+    def test_accepts_only_non_regressing_arcs(self):
+        # b 改善、c 退化、d 改善
+        effects = {"a": -0.02, "b": -0.05, "c": -0.01, "d": -0.08}
+
+        def run_trial(ids):
+            worst = min(effects[i] for i in ids)
+            return {
+                "miq_returncode": 0, "qex_returncode": 0,
+                "scaled_jacobian_min": worst, "planarity_p95": 0.25,
+            }
+
+        result = admit_oracle(
+            ranked_arc_ids=["a", "b", "c", "d"],
+            arc_edges={k: [[0, 1]] for k in "abcd"},
+            baseline_trial=_baseline_trial(),
+            run_trial=run_trial,
+            config=OracleAdmissionConfig(max_selected=4),
+        )
+        # a 接受(-0.02>-0.03)；b 与已选的 a 一起仍 -0.05 退化 -> 拒；
+        # c 与 a 一起 -0.02 -> 收；d 会让集合变 -0.08 -> 拒
+        assert result["selected_arc_ids"] == ["a", "c"]
+        rejected = {row["arc_id"]: row["reason"] for row in result["rejected"]}
+        assert rejected["b"] == "scaled_jacobian_min_regressed"
+        assert rejected["d"] == "scaled_jacobian_min_regressed"
+
+    def test_backend_failure_is_rejected(self):
+        def run_trial(ids):
+            return {"miq_returncode": 1, "qex_returncode": None,
+                    "scaled_jacobian_min": None}
+
+        result = admit_oracle(
+            ranked_arc_ids=["a"], arc_edges={"a": [[0, 1]]},
+            baseline_trial=_baseline_trial(), run_trial=run_trial,
+        )
+        assert result["selected_arc_ids"] == []
+        assert result["rejected"][0]["reason"] == "backend_miq"
+
+    def test_real_backend_semantics_every_trial_re_evaluates_the_set(self):
+        """每次试跑都必须带上【当前已接受集合】+ 新弧，不能独立评价后合并。"""
+
+        seen: list[list[str]] = []
+
+        def run_trial(ids):
+            seen.append(list(ids))
+            return {"miq_returncode": 0, "qex_returncode": 0,
+                    "scaled_jacobian_min": -0.02}
+
+        admit_oracle(
+            ranked_arc_ids=["a", "b", "c"], arc_edges={k: [[0, 1]] for k in "abc"},
+            baseline_trial=_baseline_trial(), run_trial=run_trial,
+            config=OracleAdmissionConfig(max_selected=2),
+        )
+        assert seen == [["a"], ["a", "b"]]
+
+    def test_cap_is_enforced(self):
+        def run_trial(ids):
+            return {"miq_returncode": 0, "qex_returncode": 0,
+                    "scaled_jacobian_min": -0.02}
+
+        result = admit_oracle(
+            ranked_arc_ids=list("abcdef"), arc_edges={k: [[0, 1]] for k in "abcdef"},
+            baseline_trial=_baseline_trial(), run_trial=run_trial,
+            config=OracleAdmissionConfig(max_selected=2),
+        )
+        assert result["selected_count"] == 2
+        assert sum(row["reason"] == "selected_cap" for row in result["rejected"]) == 4
+
+    def test_missing_baseline_metric_is_reported_not_silently_passed(self):
+        def run_trial(ids):
+            return {"miq_returncode": 0, "qex_returncode": 0,
+                    "scaled_jacobian_min": -0.02}
+
+        result = admit_oracle(
+            ranked_arc_ids=["a"], arc_edges={"a": [[0, 1]]},
+            baseline_trial={"miq_returncode": 0, "qex_returncode": 0},
+            run_trial=run_trial,
+        )
+        assert result["selected_arc_ids"] == []
+        assert "unavailable" in result["rejected"][0]["reason"]
+
+    def test_is_deterministic(self):
+        def run_trial(ids):
+            return {"miq_returncode": 0, "qex_returncode": 0,
+                    "scaled_jacobian_min": -0.02}
+
+        kwargs = dict(
+            ranked_arc_ids=["a", "b"], arc_edges={"a": [[0, 1]], "b": [[1, 2]]},
+            baseline_trial=_baseline_trial(), run_trial=run_trial,
+        )
+        first = admit_oracle(**kwargs)
+        second = admit_oracle(**kwargs)
+        assert first == second

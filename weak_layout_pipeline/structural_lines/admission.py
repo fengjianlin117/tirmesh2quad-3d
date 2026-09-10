@@ -284,6 +284,105 @@ def admit(
     }
 
 
+@dataclass(frozen=True)
+class OracleAdmissionConfig:
+    """判据配置：**oracle 模式**（真实 MIQ+QEx 试跑 + quad 质量层判定）。
+
+    为什么不是解析判据：实测（见 `research_runs/pilot/判据探索.md`）表明失败**不在
+    UV 层**——`quality.scaled_jacobian_min` 是**四边形网格在 3D 下的几何形状**指标
+    （检测反向/蝴蝶结 quad），而这些失败案例的 UV 参数化是干净的。因此基于 UV 的
+    所有判据（ρ、修正端点退化、near-zero UV、mismatch 环闭合）都看不见它。
+
+    有效的判据是：**跑一次真实 MIQ+QEx，看 guard 指标相对「成功 baseline」是否退化**。
+    代价是每次候选评估一次后端试跑（O(N) 次），这正是待办 §阶段2 预留的
+    ``backend_oracle`` 保守方案。
+    """
+
+    max_selected: int = 4
+    guard_metrics: tuple[str, ...] = ("scaled_jacobian_min",)
+    # 允许的退化余量（绝对量，作用于 guard_metrics）。
+    min_margin: float = 0.0
+
+
+def _oracle_verdict(
+    candidate: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+    config: OracleAdmissionConfig,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    reasons: list[str] = []
+    miq_rc = candidate.get("miq_returncode")
+    qex_rc = candidate.get("qex_returncode")
+    # 后端在 MIQ 失败时会把 QEx 记成 {"returncode": None, "skipped": True}，
+    # 所以这里必须容忍 None，不能直接 int()。
+    if miq_rc is None or int(miq_rc) != 0:
+        reasons.append("backend_miq")
+    elif qex_rc is None or int(qex_rc) != 0:
+        reasons.append("backend_qex")
+    measurements: dict[str, Any] = {}
+    for metric in config.guard_metrics:
+        base_value = baseline.get(metric)
+        candidate_value = candidate.get(metric)
+        measurements[f"baseline_{metric}"] = base_value
+        measurements[metric] = candidate_value
+        if base_value is None or candidate_value is None:
+            reasons.append(f"{metric}_unavailable")
+            continue
+        if float(candidate_value) < float(base_value) - config.min_margin:
+            reasons.append(f"{metric}_regressed")
+    return not reasons, reasons, measurements
+
+
+def admit_oracle(
+    *,
+    ranked_arc_ids: Sequence[str],
+    arc_edges: Mapping[str, Sequence[Sequence[int]]],
+    baseline_trial: Mapping[str, Any],
+    run_trial: Any,
+    config: OracleAdmissionConfig | None = None,
+) -> dict[str, Any]:
+    """Sequential admission judged by a real MIQ+QEx trial per candidate set.
+
+    ``run_trial(arc_ids: list[str]) -> dict`` must return at least
+    ``miq_returncode``, ``qex_returncode`` and every guarded metric. It is
+    injected so this stays testable without spawning the backend.
+    """
+
+    settings = config or OracleAdmissionConfig()
+    accepted: list[str] = []
+    sequence: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    trials: list[dict[str, Any]] = []
+    for arc_id in ranked_arc_ids:
+        if len(accepted) >= settings.max_selected:
+            rejected.append({"arc_id": arc_id, "reason": "selected_cap"})
+            continue
+        trial_ids = accepted + [arc_id]
+        trial = dict(run_trial(trial_ids))
+        ok, reasons, measurements = _oracle_verdict(trial, baseline_trial, settings)
+        trials.append({"arc_ids": trial_ids, "accepted": ok, "reasons": reasons, **trial})
+        sequence.append({"arc_id": arc_id, "accepted": ok, "reasons": reasons, **measurements})
+        if ok:
+            accepted.append(arc_id)
+        else:
+            rejected.append({"arc_id": arc_id, "reason": reasons[0], "reasons": reasons})
+    return {
+        "schema_version": "weak-layout.oracle-admission.v1",
+        "admission_rule": "real MIQ+QEx trial; guard metrics must not regress vs baseline",
+        "config": {
+            "max_selected": settings.max_selected,
+            "guard_metrics": list(settings.guard_metrics),
+            "min_margin": settings.min_margin,
+        },
+        "baseline": dict(baseline_trial),
+        "candidate_count": len(ranked_arc_ids),
+        "selected_arc_ids": accepted,
+        "selected_count": len(accepted),
+        "sequence": sequence,
+        "trials": trials,
+        "rejected": sorted(rejected, key=lambda row: row["arc_id"]),
+    }
+
+
 def verify_with_backend(
     admission: dict[str, Any],
     *,
