@@ -16,9 +16,9 @@ manifest 在服务器上且已不可得，也没有保留完整唯一的 Arc3/Ar
 helpful / harmful 的判定口径（写死在本文件，可追溯）：
 
 - ``backend_failure``：MIQ 或 QEx 返回非 0；
-- ``harmful``：候选引入了 baseline 本来没有的失败门
-  （``uv`` 上出现 near-zero UV face 或 orientation flip、``topology`` 被破坏、
-  ``quality`` 的 scaled Jacobian 掉到 <= 0 等）；
+- ``harmful``：candidate 的 ``scaled_jacobian_min`` 相对成功 baseline 退化超过
+  ``OracleAdmissionConfig.min_margin``（**与准入判据同一口径**），或引入了
+  baseline 本来没有的失败门；
 - ``helpful``：候选通过了 baseline 通过的全部门，且 ``planarity_p95`` 相对
   baseline 有 ``--improve-margin``（默认 5%）以上的改善；
 - ``neutral``：其余。
@@ -49,6 +49,7 @@ from weak_layout_pipeline.backend.runner import sha256
 from weak_layout_pipeline.direction_field.adapter import load_direction_field
 from weak_layout_pipeline.pipeline.attempts import run_attempt
 from weak_layout_pipeline.pipeline.mesh import load_obj, triangle_geometry
+from weak_layout_pipeline.structural_lines.admission import OracleAdmissionConfig
 
 
 SCHEMA = "weak-layout.pilot-arcs.v1"
@@ -136,11 +137,34 @@ def _gate_summary(report: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def _classify(
-    baseline: Mapping[str, Any], candidate: Mapping[str, Any], margin: float
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    margin: float,
+    *,
+    guard: str = "scaled_jacobian_min",
+    guard_margin: float = OracleAdmissionConfig.min_margin,
 ) -> tuple[str, str]:
+    """Label a single arc consistent with the admission criterion.
+
+    与准入判据统一：**guard 指标（quad 质量层的 ``scaled_jacobian_min``）相对成功
+    baseline 退化**即判 harmful。旧定义只看「是否引入新的失败门 + planarity 是否
+    改善」，与准入判据矛盾——实测 ``geo-000000`` 按旧定义是 helpful，但按严格口径
+    它把 ``sj_min`` 从 −0.0323 推到 −0.0433（退化）。
+    """
+
     if candidate.get("backend_failure"):
         return "backend_failure", "MIQ or QEx returned non-zero"
-    base_passed = set(baseline["gates"])
+
+    base_guard = baseline.get(guard)
+    cand_guard = candidate.get(guard)
+    if base_guard is not None and cand_guard is not None:
+        if float(cand_guard) < float(base_guard) - float(guard_margin):
+            return (
+                "harmful",
+                f"{guard} regressed: {float(cand_guard):+.5f} < "
+                f"{float(base_guard):+.5f} − {guard_margin}",
+            )
+
     base_passed = {name for name, ok in baseline["gates"].items() if ok}
     introduced = sorted(
         name
@@ -149,6 +173,7 @@ def _classify(
     )
     if introduced:
         return "harmful", f"introduced failing gate(s): {', '.join(introduced)}"
+
     base_plan = baseline.get("planarity_p95")
     cand_plan = candidate.get("planarity_p95")
     if base_plan and cand_plan is not None:
