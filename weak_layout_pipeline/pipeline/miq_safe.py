@@ -206,6 +206,67 @@ def make_probe_runner(
     return run_probe
 
 
+def make_trial_runner(
+    *,
+    mesh_path: Path,
+    pd1_path: Path,
+    pd2_path: Path,
+    field: Any,
+    mesh: Mesh,
+    h0: float,
+    gsize: float,
+    miq_executable: str | Path,
+    qex_executable: str | Path,
+    output_dir: Path,
+    timeout_seconds: int = 900,
+    prefix: str = "trial",
+    arc_edges: Mapping[str, Any] | None = None,
+    arc_ids: Sequence[str] = (),
+) -> Any:
+    """Return ``run_trial(density) -> trial record`` for arbitrary densities.
+
+    The hard-feature set is bound up front (``arc_edges`` / ``arc_ids``), so the
+    returned callable matches what
+    :func:`weak_layout_pipeline.size_field.reconciled.reconcile_size_field`
+    expects. Injected so the reconciliation uses the *same* judging code path as
+    admission (阶段 4 与阶段 3 判据不分叉).
+    """
+
+    from weak_layout_pipeline.pipeline.attempts import run_attempt
+
+    state = {"n": 0}
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bound_edges = dict(arc_edges or {})
+    bound_ids = list(arc_ids)
+
+    def run_trial(density: np.ndarray) -> dict[str, Any]:
+        state["n"] += 1
+        density_dir = output_dir / f"density_{state['n']:03d}"
+        density_dir.mkdir(parents=True, exist_ok=True)
+        rho = np.asarray(density, dtype=float)
+        np.savetxt(density_dir / "face_density.txt", rho, fmt="%.17g")
+        selection = _oracle_selection(bound_ids, bound_edges)
+        attempt = run_attempt(
+            name=f"{prefix}_{state['n']:03d}",
+            output=output_dir,
+            mesh_path=Path(mesh_path),
+            pd1_path=Path(pd1_path),
+            pd2_path=Path(pd2_path),
+            field=field,
+            selection=selection,
+            size_result={"directory": density_dir, "rho": rho, "size": rho * h0},
+            h0=h0,
+            gsize=float(gsize),
+            miq_executable=miq_executable,
+            qex_executable=qex_executable,
+            timeout_seconds=timeout_seconds,
+        )
+        return _trial_record(attempt)
+
+    return run_trial
+
+
 def _executable_record(path: str | Path | None) -> dict[str, Any] | None:
     if path is None:
         return None
@@ -477,6 +538,67 @@ def make_probe_runner(
         )
 
     return run_probe
+
+
+def make_trial_runner(
+    *,
+    mesh_path: Path,
+    pd1_path: Path,
+    pd2_path: Path,
+    field: Any,
+    mesh: Mesh,
+    h0: float,
+    gsize: float,
+    miq_executable: str | Path,
+    qex_executable: str | Path,
+    output_dir: Path,
+    timeout_seconds: int = 900,
+    prefix: str = "trial",
+    arc_edges: Mapping[str, Any] | None = None,
+    arc_ids: Sequence[str] = (),
+) -> Any:
+    """Return ``run_trial(density) -> trial record`` for arbitrary densities.
+
+    The hard-feature set is bound up front (``arc_edges`` / ``arc_ids``), so the
+    returned callable matches what
+    :func:`weak_layout_pipeline.size_field.reconciled.reconcile_size_field`
+    expects. Injected so the reconciliation uses the *same* judging code path as
+    admission (阶段 4 与阶段 3 判据不分叉).
+    """
+
+    from weak_layout_pipeline.pipeline.attempts import run_attempt
+
+    state = {"n": 0}
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bound_edges = dict(arc_edges or {})
+    bound_ids = list(arc_ids)
+
+    def run_trial(density: np.ndarray) -> dict[str, Any]:
+        state["n"] += 1
+        density_dir = output_dir / f"density_{state['n']:03d}"
+        density_dir.mkdir(parents=True, exist_ok=True)
+        rho = np.asarray(density, dtype=float)
+        np.savetxt(density_dir / "face_density.txt", rho, fmt="%.17g")
+        selection = _oracle_selection(bound_ids, bound_edges)
+        attempt = run_attempt(
+            name=f"{prefix}_{state['n']:03d}",
+            output=output_dir,
+            mesh_path=Path(mesh_path),
+            pd1_path=Path(pd1_path),
+            pd2_path=Path(pd2_path),
+            field=field,
+            selection=selection,
+            size_result={"directory": density_dir, "rho": rho, "size": rho * h0},
+            h0=h0,
+            gsize=float(gsize),
+            miq_executable=miq_executable,
+            qex_executable=qex_executable,
+            timeout_seconds=timeout_seconds,
+        )
+        return _trial_record(attempt)
+
+    return run_trial
 
 
 def _executable_record(path: str | Path | None) -> dict[str, Any] | None:

@@ -32,7 +32,7 @@ from weak_layout_pipeline.pipeline.reporting import (
 from weak_layout_pipeline.size_field.constrained import solve_constrained_size_field
 from weak_layout_pipeline.pipeline.miq_safe import (
     MiqSafeConfig,
-    make_probe_runner,
+    make_trial_runner,
     select_miq_safe_arcs,
 )
 from weak_layout_pipeline.size_field.reconciled import reconcile_size_field
@@ -316,28 +316,35 @@ def run_joint_pipeline(
         # 阶段4：尺寸场只在准入之后参与；在【该密度下】重跑 whole-set safety probe，
         # 恶化则沿阻尼阶梯把 rho 拉向 uniform（同时充任 trust region 之后的回滚）。
         started = time.perf_counter()
+        _admitted = list(
+            miq_safe_initial["audit"]["admission"]["selected_arc_ids"]
+        )
+        _arc_edges = {
+            str(row["arc_id"]): [
+                tuple(int(v) for v in e) for e in row["arc"].get("mesh_edges", ())
+            ]
+            for row in final_selection.get("selected_arcs", ())
+        }
         reconciliation = reconcile_size_field(
             mesh=mesh,
             rho=np.asarray(final_size["rho"], dtype=float),
-            selected_arc_edges={
-                str(row["arc_id"]): row["arc"].get("mesh_edges", ())
-                for row in final_selection.get("selected_arcs", ())
-            },
-            mesh_path=mesh_file,
-            pd1_path=pd1_path,
-            pd2_path=pd2_path,
-            gsize=backend_gsize,
-            probe_executable=probe_executable,
-            work_dir=output / "size_field" / "reconciled",
-            run_probe=make_probe_runner(
-                probe_executable=probe_executable,
+            selected_arc_edges=_arc_edges,
+            run_trial=make_trial_runner(
                 mesh_path=mesh_file,
                 pd1_path=pd1_path,
                 pd2_path=pd2_path,
+                field=field,
+                mesh=mesh,
+                h0=h0,
                 gsize=backend_gsize,
+                miq_executable=miq_executable,
+                qex_executable=qex_executable,
+                output_dir=output / "size_field" / "reconciled_trials",
                 timeout_seconds=timeout_seconds,
+                arc_edges=_arc_edges,
+                arc_ids=_admitted,
             ),
-            timeout_seconds=timeout_seconds,
+            baseline_trial=miq_safe_initial["audit"]["baseline_trial"],
         )
         timing["size_reconciliation"] = time.perf_counter() - started
         _write_json(

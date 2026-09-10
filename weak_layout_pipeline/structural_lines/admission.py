@@ -310,7 +310,7 @@ class OracleAdmissionConfig:
     min_margin: float = 0.01
 
 
-def _oracle_verdict(
+def oracle_verdict(
     candidate: Mapping[str, Any],
     baseline: Mapping[str, Any],
     config: OracleAdmissionConfig,
@@ -364,7 +364,7 @@ def admit_oracle(
             continue
         trial_ids = accepted + [arc_id]
         trial = dict(run_trial(trial_ids))
-        ok, reasons, measurements = _oracle_verdict(trial, baseline_trial, settings)
+        ok, reasons, measurements = oracle_verdict(trial, baseline_trial, settings)
         trials.append({"arc_ids": trial_ids, "accepted": ok, "reasons": reasons, **trial})
         sequence.append({"arc_id": arc_id, "accepted": ok, "reasons": reasons, **measurements})
         if ok:
