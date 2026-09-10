@@ -25,6 +25,7 @@ g++ -std=c++17 -O2 "$HERE/run_weak_layout_miq.cpp" \
   "$COMISO_ROOT/Solver/EigenLDLTSolver.cc" \
   -I /usr/include/eigen3 -I /usr/include \
   -I "$LIBIGL_ROOT/include" -I "$PROJECT_ROOT" \
+  -I "$(dirname "$COMISO_ROOT")" \
   -I "$COMISO_ROOT/ext/gmm-4.2/include" \
   -DINCLUDE_TEMPLATES \
   -o "$HERE/run_weak_layout_miq" \
