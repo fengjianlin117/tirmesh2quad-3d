@@ -301,7 +301,13 @@ class OracleAdmissionConfig:
     max_selected: int = 4
     guard_metrics: tuple[str, ...] = ("scaled_jacobian_min",)
     # 允许的退化余量（绝对量，作用于 guard_metrics）。
-    min_margin: float = 0.0
+    #
+    # 数据依据（`research_runs/pilot/判据探索.md` §7）：后端是确定性的（同配置两次
+    # 运行 sj_min 逐位一致，噪声为零），所以余量不是抗噪，而是「分布有没有间隙」。
+    # model4 全池 34 条单弧的 delta 分成两簇——一簇贴零（-0.0003 ~ +0.002），
+    # 另一簇在 -0.09 ~ -0.11，中间是空的。任何落在 [0.001, 0.09] 的余量都在间隙里；
+    # min_margin=0 会把 delta=-3e-05 这种贴零弧误判为退化。
+    min_margin: float = 0.01
 
 
 def _oracle_verdict(
