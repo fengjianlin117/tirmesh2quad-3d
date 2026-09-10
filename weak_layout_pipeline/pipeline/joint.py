@@ -30,7 +30,12 @@ from weak_layout_pipeline.pipeline.reporting import (
     _write_json,
 )
 from weak_layout_pipeline.size_field.constrained import solve_constrained_size_field
-from weak_layout_pipeline.pipeline.miq_safe import MiqSafeConfig, select_miq_safe_arcs
+from weak_layout_pipeline.pipeline.miq_safe import (
+    MiqSafeConfig,
+    make_probe_runner,
+    select_miq_safe_arcs,
+)
+from weak_layout_pipeline.size_field.reconciled import reconcile_size_field
 from weak_layout_pipeline.structural_lines.evidence import compute_arc_evidence
 from weak_layout_pipeline.structural_lines.selection import (
     arc_utility,
@@ -303,6 +308,57 @@ def run_joint_pipeline(
         final_size_dir / "size_field.ply",
         output / "visualizations" / "final_size_field.ply",
     )
+
+    if method == "miq-safe-coarse-layout":
+        # 阶段4：尺寸场只在准入之后参与；在【该密度下】重跑 whole-set safety probe，
+        # 恶化则沿阻尼阶梯把 rho 拉向 uniform（同时充任 trust region 之后的回滚）。
+        started = time.perf_counter()
+        reconciliation = reconcile_size_field(
+            mesh=mesh,
+            rho=np.asarray(final_size["rho"], dtype=float),
+            selected_arc_edges={
+                str(row["arc_id"]): row["arc"].get("mesh_edges", ())
+                for row in final_selection.get("selected_arcs", ())
+            },
+            mesh_path=mesh_file,
+            pd1_path=pd1_path,
+            pd2_path=pd2_path,
+            gsize=backend_gsize,
+            probe_executable=probe_executable,
+            work_dir=output / "size_field" / "reconciled",
+            run_probe=make_probe_runner(
+                probe_executable=probe_executable,
+                mesh_path=mesh_file,
+                pd1_path=pd1_path,
+                pd2_path=pd2_path,
+                gsize=backend_gsize,
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout_seconds=timeout_seconds,
+        )
+        timing["size_reconciliation"] = time.perf_counter() - started
+        _write_json(
+            output / "size_reconciliation.json",
+            {k: v for k, v in reconciliation.items() if k != "rho"},
+        )
+        reconciled_dir = output / "size_field" / "reconciled"
+        reconciled_dir.mkdir(parents=True, exist_ok=True)
+        np.savetxt(
+            reconciled_dir / "face_density.txt",
+            reconciliation["rho"], fmt="%.17g",
+        )
+        np.savetxt(
+            reconciled_dir / "face_size.txt",
+            reconciliation["rho"] * h0, fmt="%.17g",
+        )
+        final_size = dict(final_size)
+        final_size["directory"] = str(reconciled_dir.resolve())
+        final_size["rho"] = reconciliation["rho"]
+        final_size["size"] = reconciliation["rho"] * h0
+        final_size["reconciliation"] = {
+            "accepted_damping": reconciliation["accepted_damping"],
+            "damped": reconciliation["damped"],
+        }
 
     started = time.perf_counter()
     primary = _run_attempt(

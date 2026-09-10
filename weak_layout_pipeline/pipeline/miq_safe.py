@@ -112,6 +112,40 @@ def _run_probe(
     }
 
 
+def make_probe_runner(
+    *,
+    probe_executable: str | Path,
+    mesh_path: Path,
+    pd1_path: Path,
+    pd2_path: Path,
+    gsize: float,
+    timeout_seconds: int = 900,
+) -> Any:
+    """Return a ``run_probe(density=, prefix=, hard_edges=, solve=)`` callable.
+
+    Injected into :func:`weak_layout_pipeline.size_field.reconciled.reconcile_size_field`
+    so that module stays free of subprocess plumbing (and stays testable).
+    """
+
+    def run_probe(
+        *, density: Path, prefix: Path, hard_edges: Path | None, solve: bool
+    ) -> dict[str, Any]:
+        return _run_probe(
+            probe=probe_executable,
+            mesh_path=mesh_path,
+            pd1=pd1_path,
+            pd2=pd2_path,
+            density=density,
+            prefix=prefix,
+            gsize=gsize,
+            hard_edges=hard_edges,
+            solve=solve,
+            timeout=timeout_seconds,
+        )
+
+    return run_probe
+
+
 def select_miq_safe_arcs(
     *,
     mesh: Mesh,

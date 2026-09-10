@@ -48,9 +48,10 @@ def _write_dump(
     sizes = {
         "n_vert_vars": n_vert_vars,
         "n_integer_vars": 0,
-        "num_cut_constraint": a.shape[0],  # n_fixed_vars = 0
-        "num_userdefined_constraint": 0,
+        # 基线 2 行（钉住原点），公式为 num_cut_constraint*2 + n_fixed_vars*2
+        "num_cut_constraint": a.shape[0] // 2,
         "n_fixed_vars": 0,
+        "num_userdefined_constraint": 0,
         "size_matrix": n_vert_vars * 2,
         "scalar_size": n_vert_vars * 2,
         "num_constraint_equations": a.shape[0],
