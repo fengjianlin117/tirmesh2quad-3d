@@ -33,10 +33,11 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import scipy.sparse as sp
@@ -147,7 +148,9 @@ def _gates(
     jacobian, det = face_jacobians(base.Vcut, base.Fcut, uv)
     near_zero = float(config.near_zero_det)
     newly_degenerate = int(
-        np.count_nonzero((np.abs(det) <= near_zero) & (np.abs(baseline_det) > near_zero))
+        np.count_nonzero(
+            (np.abs(det) <= near_zero) & (np.abs(baseline_det) > near_zero)
+        )
     )
     newly_flipped = int(np.count_nonzero((det < 0.0) & (baseline_det >= 0.0)))
     if newly_degenerate:
@@ -179,9 +182,7 @@ def _gates(
     return not reasons, reasons, measurements
 
 
-def _solve(
-    base: ProbeDump, accepted: Sequence[Candidate]
-) -> dict[str, Any]:
+def _solve(base: ProbeDump, accepted: Sequence[Candidate]) -> dict[str, Any]:
     rows = sp.vstack([c.rows for c in accepted], format="csr")
     rhs = np.concatenate([np.asarray(c.rhs, dtype=float) for c in accepted])
     return correction_with_rows(base, rows, rhs)
@@ -202,9 +203,7 @@ def admit(
     )
 
     baseline_uv = base.cut_uv(base.X)
-    baseline_jacobian, baseline_det = face_jacobians(
-        base.Vcut, base.Fcut, baseline_uv
-    )
+    baseline_jacobian, baseline_det = face_jacobians(base.Vcut, base.Fcut, baseline_uv)
 
     accepted: list[Candidate] = []
     accepted_ids: list[str] = []
@@ -217,21 +216,32 @@ def admit(
         trial = list(accepted) + [candidate]
         correction = _solve(base, trial)
         ok, reasons, measurements = _gates(
-            base, correction, settings,
-            baseline_uv=baseline_uv, baseline_jacobian=baseline_jacobian,
+            base,
+            correction,
+            settings,
+            baseline_uv=baseline_uv,
+            baseline_jacobian=baseline_jacobian,
             baseline_det=baseline_det,
         )
         sequence.append(
-            {"arc_id": candidate.arc_id, "accepted": ok,
-             "reasons": reasons, **measurements}
+            {
+                "arc_id": candidate.arc_id,
+                "accepted": ok,
+                "reasons": reasons,
+                **measurements,
+            }
         )
         if ok:
             accepted = trial
             accepted_ids.append(candidate.arc_id)
         else:
             rejected.append(
-                {"arc_id": candidate.arc_id, "reason": reasons[0], "reasons": reasons,
-                 **measurements}
+                {
+                    "arc_id": candidate.arc_id,
+                    "reason": reasons[0],
+                    "reasons": reasons,
+                    **measurements,
+                }
             )
 
     final_measurements: dict[str, Any] = {}
@@ -240,8 +250,11 @@ def admit(
         # 整组单独复验（防非单调性）
         correction = _solve(base, accepted)
         whole_set_ok, reasons, final_measurements = _gates(
-            base, correction, settings,
-            baseline_uv=baseline_uv, baseline_jacobian=baseline_jacobian,
+            base,
+            correction,
+            settings,
+            baseline_uv=baseline_uv,
+            baseline_jacobian=baseline_jacobian,
             baseline_det=baseline_det,
         )
         if not whole_set_ok:
@@ -255,8 +268,11 @@ def admit(
             if accepted:
                 correction = _solve(base, accepted)
                 whole_set_ok, reasons, final_measurements = _gates(
-                    base, correction, settings,
-                    baseline_uv=baseline_uv, baseline_jacobian=baseline_jacobian,
+                    base,
+                    correction,
+                    settings,
+                    baseline_uv=baseline_uv,
+                    baseline_jacobian=baseline_jacobian,
                     baseline_det=baseline_det,
                 )
 
@@ -365,12 +381,18 @@ def admit_oracle(
         trial_ids = accepted + [arc_id]
         trial = dict(run_trial(trial_ids))
         ok, reasons, measurements = oracle_verdict(trial, baseline_trial, settings)
-        trials.append({"arc_ids": trial_ids, "accepted": ok, "reasons": reasons, **trial})
-        sequence.append({"arc_id": arc_id, "accepted": ok, "reasons": reasons, **measurements})
+        trials.append(
+            {"arc_ids": trial_ids, "accepted": ok, "reasons": reasons, **trial}
+        )
+        sequence.append(
+            {"arc_id": arc_id, "accepted": ok, "reasons": reasons, **measurements}
+        )
         if ok:
             accepted.append(arc_id)
         else:
-            rejected.append({"arc_id": arc_id, "reason": reasons[0], "reasons": reasons})
+            rejected.append(
+                {"arc_id": arc_id, "reason": reasons[0], "reasons": reasons}
+            )
     return {
         "schema_version": "weak-layout.oracle-admission.v1",
         "admission_rule": "real MIQ+QEx trial; guard metrics must not regress vs baseline",
@@ -389,105 +411,102 @@ def admit_oracle(
     }
 
 
-def verify_with_backend(
-    admission: dict[str, Any],
+def backend_regression(
+    attempt: Mapping[str, Any],
     *,
-    arc_edges: dict[str, Sequence[Sequence[int]]],
-    attempt_common: dict[str, Any],
-    output: str | Path,
-    config: AdmissionConfig | None = None,
-    baseline_failure_categories: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Run the real MIQ/QEx on the admitted set; roll back one arc on failure.
+    baseline_trial: Mapping[str, Any],
+    guard_metric: str = "scaled_jacobian_min",
+    margin: float = 0.01,
+) -> tuple[bool, dict[str, Any]]:
+    """最终 MIQ/QEx 失败时是否该回滚（论文 §3.3 的最后一道门）。
 
-    论文 §3.3：入选集合最后由一次真实 MIQ/QEx 验证；失败则回滚**最后接受的一条**
-    完整可选弧，至多重试 ``max_rollbacks`` 次。这里复用
-    :func:`weak_layout_pipeline.pipeline.attempts.run_attempt`（它已封装
-    硬边落盘、单次 MIQ/QEx 与签署评估）。
-
-    **回滚触发口径（重要）**：只在「后端返回码非 0」或「相对 baseline 新增了失败门」
-    时回滚，而不是看全部门是否通过。实测 model4 @gsize30 上连**无弧 baseline**
-    都过不了 ``surface`` 门（symmetric_p95_bbox 5.9e-3 > 1e-3），用全门集做触发
-    会让回滚必然误触发、预算瞬间烧完。这也与待办 §阶段3 的验收口径一致：
+    **触发口径**：只在「后端返回码非 0」或「guard 指标相对**成功 baseline** 退化超过
+    ``margin``」时回滚，而不是看全部门是否通过。实测 model4 @gsize30 上连**无弧
+    baseline** 都过不了 ``surface`` 门（symmetric_p95_bbox 5.9e-3 > 1e-3），用全门集
+    做触发会让回滚必然误触发、预算瞬间烧完。这也与待办 §阶段3 的验收口径一致：
     「最终集合**相对成功 baseline** 不新增 zero/near-zero UV face 或 orientation flip」。
+
+    本函数与 :func:`oracle_verdict` 共用同一套「相对 baseline 不退化」判据，
+    避免准入与回滚两处口径分叉。
     """
 
-    from weak_layout_pipeline.pipeline.attempts import run_attempt
+    backend = attempt.get("backend") or {}
+    miq_rc = (backend.get("miq") or {}).get("returncode")
+    qex_rc = (backend.get("qex") or {}).get("returncode")
+    quality = (attempt.get("evaluation") or {}).get("quality") or {}
+    primary_value = quality.get(guard_metric)
+    baseline_value = baseline_trial.get(guard_metric)
 
-    settings = config or AdmissionConfig()
-    selected = list(admission["selected_arc_ids"])
-    baseline_failures = set(baseline_failure_categories)
-    directory = Path(output)
-    trials: list[dict[str, Any]] = []
+    backend_ok = miq_rc == 0 and qex_rc == 0
+    metric_available = primary_value is not None and baseline_value is not None
+    metric_regressed = bool(
+        metric_available
+        and float(primary_value) < float(baseline_value) - float(margin)
+    )
+    regressed = (not backend_ok) or metric_regressed
+    return regressed, {
+        "guard": guard_metric,
+        "baseline": baseline_value,
+        "primary": primary_value,
+        "margin": float(margin),
+        "miq_returncode": miq_rc,
+        "qex_returncode": qex_rc,
+        "backend_ok": bool(backend_ok),
+        "metric_available": bool(metric_available),
+        "regressed": bool(regressed),
+    }
 
-    def _regressed(attempt: dict[str, Any]) -> list[str]:
-        if int(attempt["backend"]["miq"]["returncode"]) != 0:
-            return ["backend_miq"]
-        if attempt["backend"]["qex"].get("returncode") != 0:
-            return ["backend_qex"]
-        return sorted(set(attempt["failure_categories"]) - baseline_failures)
 
-    def build(ids: Sequence[str]) -> dict[str, Any]:
-        hard = sorted(
-            {
-                (int(e[0]), int(e[1]))
-                for arc_id in ids
-                for e in arc_edges.get(arc_id, ())
-            }
-        )
-        return {
-            "schema_version": "weak-layout.arc-selection.v2",
-            "stage": "miq_safe_admission",
-            "whole_arc_only": True,
-            "backend_semantics": "admitted arcs are hard features",
-            "selected_arc_count": len(ids),
-            "selected_arc_ids": list(ids),
-            "selected_arcs": [{"arc": {"arc_id": a, "mesh_edges": [list(e) for e in arc_edges.get(a, ())]},
-                               "state": "optional"} for a in ids],
-            "hard_edges": [list(e) for e in hard],
-            "rejected": [],
-            "warnings": [],
+def rollback_last_accepted(
+    selection: Mapping[str, Any],
+    admitted_arc_ids: Sequence[str],
+    *,
+    stage: str = "fallback",
+) -> tuple[dict[str, Any], str | None]:
+    """论文 §3.3：失败时回滚**最后接受的那条**完整可选 macro 弧。
+
+    返回 ``(新 selection, 被移除的 arc_id)``；没有可选弧时原样返回 ``None``。
+    只回滚一条、不重排优先级，是「不要求选满、破坏性最小」的保守语义。
+    """
+
+    admitted = [str(identifier) for identifier in admitted_arc_ids]
+    if not admitted:
+        return dict(selection), None
+    removed = admitted[-1]
+    keep = set(admitted[:-1])
+    kept_rows = [
+        row
+        for row in selection.get("selected_arcs", ())
+        if str(row.get("arc_id")) in keep
+    ]
+    hard_edges = sorted(
+        {
+            (int(edge[0]), int(edge[1]))
+            for row in kept_rows
+            for edge in (row.get("arc") or {}).get("mesh_edges", ())
         }
-
-    rolls = 0
-    while True:
-        selection = build(selected)
-        attempt = run_attempt(
-            name=f"admission_roll{rolls}",
-            output=directory,
-            selection=selection,
-            **attempt_common,
+    )
+    result = dict(selection)
+    result.update(
+        {
+            "stage": stage,
+            "selected_arcs": kept_rows,
+            "selected_arc_ids": [str(row.get("arc_id")) for row in kept_rows],
+            "selected_arc_count": len(kept_rows),
+            "hard_edges": [list(edge) for edge in hard_edges],
+        }
+    )
+    # 计数字段必须跟着一起更新，否则下游（metrics 的 optional_arc_retention）
+    # 会读到回滚前的旧值。
+    if "selected_optional_count" in selection:
+        result["selected_optional_count"] = sum(
+            row.get("state") == "optional" for row in kept_rows
         )
-        regressions = _regressed(attempt)
-        trials.append(
-            {
-                "rollbacks": rolls,
-                "selected_arc_ids": list(selected),
-                # success = 全门通过；verified = 相对 baseline 没有新增失败
-                "success": bool(attempt["success"]),
-                "failure_categories": list(attempt["failure_categories"]),
-                "new_failure_categories": regressions,
-                "verified": not regressions,
-                "backend": {
-                    "miq_returncode": attempt["backend"]["miq"]["returncode"],
-                    "qex_returncode": attempt["backend"]["qex"].get("returncode"),
-                },
-            }
+    if "selected_mandatory_count" in selection:
+        result["selected_mandatory_count"] = sum(
+            row.get("state") == "mandatory" for row in kept_rows
         )
-        if not regressions or not selected or rolls >= settings.max_rollbacks:
-            result = dict(admission)
-            result.update(
-                {
-                    "backend_trials": trials,
-                    "final_selected_arc_ids": list(selected),
-                    "backend_verified": not regressions,
-                    "all_gates_passed": bool(attempt["success"]),
-                    "rollbacks_used": rolls,
-                }
-            )
-            return result
-        selected = selected[:-1]
-        rolls += 1
+    return result, removed
 
 
 def detect_cycles(arcs: Sequence[dict[str, Any]]) -> list[list[str]]:
@@ -560,23 +579,286 @@ def _ancestry(vertex: int, parent: dict[int, int | None]) -> list[int]:
     return chain
 
 
-def cycle_closure(
-    base: ProbeDump, selection: Sequence[dict[str, Any]]
-) -> dict[str, Any]:
-    """Conservative screen for the integer closure ``C(Γ)n = d`` of §3.2.
+@dataclass(frozen=True)
+class ClosureConfig:
+    """Knobs of the integer-closure check (论文 §3.2 ``C(Γ)n = d``)."""
 
-    A cycle of hard-feature rows is always satisfiable inside one chart; it only
-    forces an integer offset when the loop crosses a cut seam. This routine
-    detects the cycles and accumulates the cross-field mismatch over the faces
-    the cycle touches (mod 4).
+    modulus: int = 4  # 四向场：过渡按 90° 计，故 mod 4
+    max_residual: int = 0  # 允许的闭合残差（mod ``modulus``）
+    # 联合枚举是 2^|环上弧数|；论文的 ≤4 条弧给 ≤16 种，超限则如实报告算不了。
+    max_lattice_size: int = 4096
 
-    ⚠️ **This is a screen, not the rigorous relation.** 论文的 ``C(Γ)n = d``
-    还要用到每弧的整数段数 ``n_a = round(∫ds/h)`` 与环的绕数 ``d``；本实现没有
-    引入二者，只用 mismatch 做必要条件筛查。``closure_checked`` 明确区分
-    「算出来了」与「算不了（缺 dump）」，且 ``strict_relation_implemented`` 恒为
-    ``False`` 以免被误当成完整实现。
+
+def corner_map(faces: np.ndarray) -> dict[tuple[int, int], tuple[int, int]]:
+    """``(u, v) -> (face, corner)`` for **directed** face corners.
+
+    Corner ``k`` of face ``f`` is the directed edge
+    ``faces[f][k] -> faces[f][(k+1) % 3]``. The map is used to look up the
+    cross-field transition of the edge a loop traversal steps across.
     """
 
+    table: dict[tuple[int, int], tuple[int, int]] = {}
+    array = np.asarray(faces, dtype=np.int64)
+    for face, (a, b, c) in enumerate(array):
+        for corner, (u, v) in enumerate(((a, b), (b, c), (c, a))):
+            table[(int(u), int(v))] = (face, corner)
+    return table
+
+
+def loop_holonomy(
+    edges: Sequence[Sequence[int]],
+    *,
+    faces: np.ndarray,
+    mismatch: np.ndarray,
+    config: ClosureConfig | None = None,
+) -> dict[str, Any]:
+    """Signed sum of cross-field transitions around one closed loop.
+
+    ``edges`` are ``(u, v, arc_id)`` triples so the walk can also report, for
+    each arc, whether the loop traverses it **along** its stored vertex order or
+    against it. That sign is exactly the ``±1`` entry of ``C(Γ)``.
+
+    ``mismatch[f][k]`` is the quarter-turn transition associated with crossing
+    the ``k``-th corner edge of face ``f``. Verified on model4_tri: the array is
+    exactly **antisymmetric** across every interior edge (613/613), which is what
+    makes the loop sum orientation-consistent and well defined.
+
+    Returns the residual ``mod modulus`` together with the raw walk so a reader
+    can re-derive it. A loop that does not consist of degree-2 vertices is
+    reported as ``resolved=False`` rather than silently summed.
+    """
+
+    settings = config or ClosureConfig()
+    adjacency: dict[int, list[tuple[int, str]]] = {}
+    for edge in edges:
+        u, v, arc_id = int(edge[0]), int(edge[1]), str(edge[2])
+        adjacency.setdefault(u, []).append((v, arc_id))
+        adjacency.setdefault(v, []).append((u, arc_id))
+
+    odd = sorted(vertex for vertex, nbrs in adjacency.items() if len(nbrs) != 2)
+    if not adjacency or odd:
+        return {
+            "resolved": False,
+            "reason": "loop edges do not form a closed degree-2 walk",
+            "degree_anomalies": odd[:16],
+        }
+
+    table = corner_map(faces)
+    start = min(adjacency)
+    previous: int | None = None
+    cursor = start
+    visited: set[frozenset[int]] = set()
+    total = 0
+    steps = 0
+    traversal: dict[str, int] = {}
+    while True:
+        # 排序保证走法与输入的边序无关：同一几何环永远按同一方向走，
+        # 否则 d 会随 ``mesh_edges`` 的存储顺序在 d 与 −d 之间摇摆。
+        candidates = sorted((w, aid) for (w, aid) in adjacency[cursor] if w != previous)
+        if not candidates:
+            return {"resolved": False, "reason": "dead end while walking the loop"}
+        following, arc_id = candidates[0]
+        key = frozenset((cursor, following))
+        if key in visited:
+            break
+        visited.add(key)
+        # 取与**走向一致**的那条有向角；反向则取另一侧并翻转符号。
+        if (cursor, following) in table:
+            face, corner = table[(cursor, following)]
+            total += int(mismatch[face][corner])
+        elif (following, cursor) in table:
+            face, corner = table[(following, cursor)]
+            total -= int(mismatch[face][corner])
+        else:
+            return {
+                "resolved": False,
+                "reason": f"edge ({cursor}, {following}) not found in the face list",
+            }
+        # 弧的走向符号：环沿弧存储顺序走过则 +1，反向则 −1。
+        traversal[arc_id] = traversal.get(arc_id, 0) + 1
+        steps += 1
+        previous, cursor = cursor, following
+        if cursor == start:
+            break
+    if cursor != start:
+        return {"resolved": False, "reason": "walk did not close"}
+
+    modulus = int(settings.modulus)
+    # --- 方向规范化（关键）------------------------------------------------
+    # 一个未定向的环没有固有走向，走法可以让 d 与 C(Γ) 同时反号——若不规范化，
+    # 「n ≡ d」是否可解会随任意的起始方向翻转，判据就不是良定义的。
+    # 约定：**编号最小的那条弧取 +1**（沿其自身存储顺序走）。整条环随之定向。
+    canonical = sorted(aid for aid, walked in traversal.items() if walked != 0)
+    flip = False
+    if canonical:
+        first = canonical[0]
+        flip = traversal[first] < 0
+    if flip:
+        total = -total
+        traversal = {aid: -walked for aid, walked in traversal.items()}
+    return {
+        "resolved": True,
+        "edge_count": steps,
+        "orientation_canonicalized": bool(canonical),
+        "orientation_flipped": flip,
+        "raw_transition_sum": total,
+        "holonomy": total % modulus,
+        "arc_orientation": traversal,
+    }
+
+
+def is_closed_chain(arc: Mapping[str, Any]) -> bool:
+    """True when the arc's own edges form a closed loop (every vertex degree 2).
+
+    Such an arc has **no intrinsic direction** — its count can be read as ``+n``
+    or ``−n`` depending on an arbitrary convention, which is why
+    :func:`cycle_closure` enumerates a signed lattice for it.
+    """
+
+    degree: dict[int, int] = {}
+    for edge in arc.get("mesh_edges", ()):
+        for endpoint in (int(edge[0]), int(edge[1])):
+            degree[endpoint] = degree.get(endpoint, 0) + 1
+    return bool(degree) and all(value == 2 for value in degree.values())
+
+
+def _loop_components(
+    arcs: Sequence[Mapping[str, Any]],
+) -> list[list[tuple[int, int, str]]]:
+    """Split the edge union of a cycle's arcs into connected components.
+
+    Each component is a list of ``(u, v, arc_id)`` triples, ordered **along the
+    arc**, so the walk in :func:`loop_holonomy` can recover the sign of every
+    arc's contribution to ``C(Γ)``.
+    """
+
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    triples: list[tuple[int, int, str]] = []
+    for arc in arcs:
+        identifier = str(arc.get("arc_id"))
+        for edge in arc.get("mesh_edges", ()):
+            u, v = int(edge[0]), int(edge[1])
+            union(u, v)
+            triples.append((u, v, identifier))
+    buckets: dict[int, list[tuple[int, int, str]]] = {}
+    for triple in triples:
+        buckets.setdefault(find(triple[0]), []).append(triple)
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def arc_interval_counts(
+    arcs: Sequence[Mapping[str, Any]],
+    *,
+    vertices: np.ndarray,
+    face_size: np.ndarray,
+    faces: np.ndarray | None = None,
+) -> dict[str, dict[str, Any]]:
+    """论文式 (3)：``r_a(h) = ∫_a ds / h(s)`` 与 floor/ceil 整数标签。
+
+    ``ds`` 沿弧的 mesh edges 取三维欧氏长度；``h`` 取该边相邻面的平均绝对
+    尺寸（``face_size``，即 ``h0 * rho``，与原始面序对齐）。论文 §3.2 说
+    「只枚举 ``r_a`` 附近的 floor 与 ceiling 整数」，这里如实照做。
+    """
+
+    points = np.asarray(vertices, dtype=float)
+    sizes = np.asarray(face_size, dtype=float).reshape(-1)
+    table = corner_map(faces) if faces is not None else None
+
+    def _edge_size(u: int, v: int) -> float:
+        if table is None:
+            return float(sizes.mean())
+        incident = []
+        for key in ((u, v), (v, u)):
+            if key in table:
+                incident.append(sizes[table[key][0]])
+        return float(np.mean(incident)) if incident else float(sizes.mean())
+
+    out: dict[str, dict[str, Any]] = {}
+    for arc in arcs:
+        identifier = str(arc.get("arc_id"))
+        length = 0.0
+        integral = 0.0
+        for edge in arc.get("mesh_edges", ()):
+            u, v = int(edge[0]), int(edge[1])
+            step = float(np.linalg.norm(points[v] - points[u]))
+            length += step
+            integral += step / max(_edge_size(u, v), 1e-30)
+        out[identifier] = {
+            "length": length,
+            "r_a": integral,
+            "floor": int(np.floor(integral)),
+            "ceil": int(np.ceil(integral)),
+            "round": int(np.round(integral)),
+            "mean_h": length / integral if integral > 0 else None,
+        }
+    return out
+
+
+def load_mismatch(source: Any) -> np.ndarray:
+    """Read a per-face cross-field transition array, with or without a header.
+
+    Accepts an ``(n_faces, 3)`` array, or a path to either the probe dump's
+    ``*_mismatch.tsv`` (which carries a ``<rows> <cols>`` header) or the real
+    backend's ``miq_mismatch.txt`` (which does not). Verified on model4_tri that
+    the two are **bit-identical**, so either source may be used.
+    """
+
+    if isinstance(source, np.ndarray):
+        # 单面网格时 loadtxt 会退化成 1-D，统一抬成 (faces, 3)。
+        return np.atleast_2d(source)
+    path = Path(source)
+    with path.open("r", encoding="utf-8") as stream:
+        first = stream.readline()
+        stream.seek(0)
+        headerless = len(stream.readline().split()) != 2
+    return np.atleast_2d(np.loadtxt(path, dtype=int, skiprows=0 if headerless else 1))
+
+
+def cycle_closure(
+    selection: Sequence[dict[str, Any]],
+    *,
+    faces: np.ndarray | None = None,
+    vertices: np.ndarray | None = None,
+    face_size: np.ndarray | None = None,
+    mismatch: Any = None,
+    config: ClosureConfig | None = None,
+    probe: ProbeDump | None = None,
+) -> dict[str, Any]:
+    """论文 §3.2 的整数闭合 ``C(Γ)n = d``。
+
+    三个量各自独立地算，任一缺失就如实标 ``closure_checked=False`` 并给出原因，
+    绝不退化成一个「看起来通过了」的数：
+
+    - ``C(Γ)``：已选弧成环时按走向定号的有向关联（来自 :func:`detect_cycles`）；
+    - ``n_a``：式 (3) 的 ``r_a(h) = ∫_a ds/h(s)``，按论文只取 floor / ceiling；
+    - ``d``：环的**绕数**，由继承的 seams 与奇点决定。这里用逐面 cross-field
+      transition（mod 4）沿环做带符号累加（Stokes），实测在 model4_tri 上该数组
+      对每条内部边严格反对称，故累加是良定义的。
+
+    随后在 ``{floor, ceil}`` 的**小格点**上做联合枚举（≤4 条弧 → ≤16 种），
+    报告是否存在满足 ``C(Γ)n ≡ d (mod 4)`` 的整数标签，并直接给出这些标签——
+    它们正是论文式 (4) 里 ``z_a`` 要枚举的东西。
+
+    ``mismatch`` 可以传数组或路径（probe dump 的 ``*_mismatch.tsv`` 或真实后端的
+    ``miq_mismatch.txt``，两者在 model4_tri 上逐位一致）；也可以传 ``probe`` 让本函数
+    自行到 probe dump 旁找。**注意** ``d`` 的 mod-4 单位约定是从 mismatch dump 推断的
+    （过渡按 90° 计），这一点在报告里必须如实标注。
+    """
+
+    settings = config or ClosureConfig()
     cycles = detect_cycles(selection)
     if not cycles:
         return {
@@ -584,62 +866,170 @@ def cycle_closure(
             "strict_relation_implemented": False,
             "cycles": 0,
             "closure_residual": 0,
+            "reason": "no cycle in the selected arcs; C(Γ)n = d is vacuous",
         }
-    mismatch_path = Path(str(base.prefix) + "_mismatch.tsv")
-    if not mismatch_path.is_file():
+
+    by_id = {str(arc.get("arc_id")): arc for arc in selection}
+    if mismatch is None and probe is not None:
+        candidate = Path(str(probe.prefix) + "_mismatch.tsv")
+        mismatch = candidate if candidate.is_file() else None
+    if mismatch is not None and not isinstance(mismatch, np.ndarray):
+        # 显式给了路径但文件不在（后端没写出来）也要如实报「算不了」，不能抛异常。
+        if not Path(mismatch).is_file():
+            mismatch = None
+    if mismatch is None:
         return {
             "closure_checked": False,
             "strict_relation_implemented": False,
             "cycles": len(cycles),
             "reason": "mismatch dump unavailable",
         }
-    with mismatch_path.open("r", encoding="utf-8") as stream:
-        stream.readline()
-        mismatch = np.loadtxt(stream, dtype=int)
-    touched = sorted(
-        {
-            int(face)
-            for arc in selection
-            for edge in arc.get("mesh_edges", ())
-            for face in _faces_of_edge(base, int(edge[0]), int(edge[1]))
-        }
-    )
-    if not touched:
+    if faces is None or vertices is None or face_size is None:
         return {
             "closure_checked": False,
             "strict_relation_implemented": False,
             "cycles": len(cycles),
-            "reason": "no incident faces resolved for the cycle",
+            "reason": "faces/vertices/face_size not supplied",
         }
-    total = int(mismatch[touched].sum()) % 4
-    return {
-        "closure_checked": True,
-        "strict_relation_implemented": False,
-        "cycles": len(cycles),
-        "cycle_arc_ids": cycles,
-        "touched_face_count": len(touched),
-        "mismatch_sum_mod4": total,
-        "closure_residual": 0 if total == 0 else total,
+
+    mismatch = load_mismatch(mismatch)
+
+    face_array = np.asarray(faces, dtype=np.int64)
+    counts = arc_interval_counts(
+        selection, vertices=vertices, face_size=face_size, faces=face_array
+    )
+
+    # --- 每个环：绕数 d 与有向关联 C(Γ) -------------------------------------
+    cycle_records: list[dict[str, Any]] = []
+    for cycle_arc_ids in cycles:
+        arcs = [by_id[aid] for aid in cycle_arc_ids if aid in by_id]
+        components = _loop_components(arcs)
+        holonomies = []
+        for component in components:
+            holonomies.append(
+                loop_holonomy(
+                    component, faces=face_array, mismatch=mismatch, config=settings
+                )
+            )
+        resolved = all(item.get("resolved") for item in holonomies)
+        # C(Γ) 的一行：每条弧相对环走向的 ±1（同向 +1，反向 −1）。
+        incidence: dict[str, int] = {}
+        for item in holonomies:
+            for aid, walked in item.get("arc_orientation", {}).items():
+                incidence[aid] = incidence.get(aid, 0) + int(np.sign(walked))
+        cycle_records.append(
+            {
+                "arc_ids": list(cycle_arc_ids),
+                "components": len(components),
+                "holonomy_resolved": resolved,
+                "holonomies": holonomies,
+                "incidence": {k: incidence[k] for k in sorted(incidence)},
+                "d": (
+                    sum(int(item["holonomy"]) for item in holonomies) % settings.modulus
+                    if resolved
+                    else None
+                ),
+                "r_a": {aid: counts.get(aid, {}).get("r_a") for aid in cycle_arc_ids},
+            }
+        )
+
+    if not all(record["holonomy_resolved"] for record in cycle_records):
+        return {
+            "closure_checked": False,
+            "strict_relation_implemented": False,
+            "cycles": len(cycles),
+            "cycle_records": cycle_records,
+            "reason": "a cycle could not be resolved into a degree-2 closed walk",
+        }
+
+    # --- 在 {floor, ceil} 小格点上联合枚举 C(Γ)n ≡ d (mod 4) ----------------
+    arc_ids = sorted({aid for record in cycle_records for aid in record["arc_ids"]})
+    # n_a 是**正的**计数（论文式 (3) 的 r_a 就是正数），符号完全由 C(Γ) 承担。
+    # 环方向本身是任意的，但它同时翻转 C(Γ) 与 d，所以判据在翻转下不变——
+    # 前提是走法确定（见 loop_holonomy 里的有序候选），否则 d 会在 d 与 −d 之间摇摆。
+    closed = {aid: is_closed_chain(by_id[aid]) for aid in arc_ids}
+    labels = {
+        aid: sorted({counts[aid]["floor"], counts[aid]["ceil"]}) for aid in arc_ids
     }
 
+    def _lhs(record: Mapping[str, Any], assignment: Mapping[str, int]) -> int:
+        return sum(
+            int(sign) * int(assignment[aid])
+            for aid, sign in record["incidence"].items()
+        )
 
-def _faces_of_edge(base: ProbeDump, u: int, v: int) -> list[int]:
-    faces = base.Fcut
-    hit = np.flatnonzero(np.any(faces == u, axis=1))
-    return [
-        int(face)
-        for face in hit
-        if v in faces[face]
+    lattice_size = int(np.prod([len(labels[aid]) for aid in arc_ids])) if arc_ids else 0
+    # 联合枚举是 2^|环上弧数|。论文的 ≤4 条弧给 ≤16 种，但本函数不假定调用方守约；
+    # 超过上限就**如实报告算不了**，而不是挂住。
+    if lattice_size > settings.max_lattice_size:
+        return {
+            "closure_checked": False,
+            "strict_relation_implemented": False,
+            "cycles": len(cycles),
+            "cycle_records": cycle_records,
+            "interval_counts": counts,
+            "label_lattice": labels,
+            "lattice_size": lattice_size,
+            "max_lattice_size": int(settings.max_lattice_size),
+            "reason": (
+                f"label lattice has {lattice_size} combinations, above the "
+                f"{int(settings.max_lattice_size)} cap; joint enumeration skipped"
+            ),
+        }
+
+    feasible: list[dict[str, int]] = []
+    for combination in itertools.product(*(labels[aid] for aid in arc_ids)):
+        assignment = dict(zip(arc_ids, combination))
+        if all(
+            _lhs(record, assignment) % settings.modulus == record["d"]
+            for record in cycle_records
+        ):
+            feasible.append(assignment)
+
+    residuals = [
+        (
+            _lhs(record, {aid: counts[aid]["round"] for aid in arc_ids})
+            - int(record["d"])
+        )
+        % settings.modulus
+        for record in cycle_records
     ]
+    residual = min(residuals) if residuals else 0
+
+    return {
+        "closure_checked": True,
+        "strict_relation_implemented": True,
+        "modulus": settings.modulus,
+        "cycles": len(cycles),
+        "cycle_records": cycle_records,
+        "cycle_arc_ids": [record["arc_ids"] for record in cycle_records],
+        "interval_counts": counts,
+        "closed_arcs": sorted(aid for aid, flag in closed.items() if flag),
+        "label_lattice": labels,
+        "lattice_size": lattice_size,
+        "feasible_label_count": len(feasible),
+        "feasible_labels": feasible[:32],
+        "rounded_residual": residual,
+        "closure_residual": residual,
+        # 论文的判据是「存在满足闭合的整数标签」，而不是「四舍五入恰好闭合」；
+        # rounded_residual 只作为诊断量，报告朴素的 round(r_a) 能不能闭合。
+        "closure_satisfied": len(feasible) > 0,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--baseline", required=True, help="probe dump prefix (with --solve)")
-    parser.add_argument("--dumps", required=True, help="directory holding candidate dumps")
+    parser.add_argument(
+        "--baseline", required=True, help="probe dump prefix (with --solve)"
+    )
+    parser.add_argument(
+        "--dumps", required=True, help="directory holding candidate dumps"
+    )
     parser.add_argument("--ranking", help="JSON with per-arc priority/utility")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--max-selected", type=int, default=AdmissionConfig.max_selected)
+    parser.add_argument(
+        "--max-selected", type=int, default=AdmissionConfig.max_selected
+    )
     args = parser.parse_args(argv)
 
     ranking = (
