@@ -1,33 +1,27 @@
 """保守顺序 arc admission（待办 §阶段3）。
 
-**与论文 §3.3 的一处偏离（已实测裁定）**：论文的准入门是
-``max_f ρ_f ≤ τ_J < 1``。阶段 2a/2b 用两条独立路径（真实 MIQ 重解 / 式 (4) 解析）
-证明它在 model4 上不可用——两条 harmful 弧的 ρ_max 是 1.00287/1.00306，
-而一条 **helpful** 弧是 1.00794，阈值扫描证明不存在能分开的阈值
-（阶段 2b 报告）。因此这里把 ρ 降级为**报告量**，准入门改用
-**解析修正端点无退化**：解式 (4) 得到 Δx，检查修正后 UV 相对 baseline
-不新增 zero/near-zero 面、不新增翻转面。该判据在 model4 上
-``TP=2 FN=0 FP=0 TN=47``。
+本模块有**两条**准入路径，实际使用的是后者：
 
-算法（骨架严格按论文 §3.3 + 待办 §阶段3）：
+- :func:`admit` —— **解析**路径（论文式 (4)：冻结 k₀ 后的最小连续修正）。
+  现仅作消融对照保留。
+- :func:`admit_oracle` —— **oracle** 路径，`miq-safe-coarse-layout` 走的是它：
+  对每个候选集合跑一次**真实 MIQ+QEx**，判据是 quad 质量指标相对成功 baseline
+  不退化。**为什么不用解析判据**：实测失败**不在 UV 层**——
+  `quality.scaled_jacobian_min` 是四边形网格在 3D 下的几何形状指标（反向/蝴蝶结
+  quad），而这些失败案例的 UV 参数化是干净的，所以所有基于 UV 的解析判据
+  （ρ、修正端点退化、near-zero UV、mismatch 环闭合）全都看不见它。
+- 论文 §3.3 的门是 ``max_f ρ_f ≤ τ_J < 1``。阶段 2a/2b 用两条独立路径
+  （真实 MIQ 重解 / 式 (4) 解析）证明它在 model4 上**不可用**：两条 harmful 弧的
+  ρ_max 是 1.00287/1.00306，而一条 **helpful** 弧是 1.00794——排序方向是反的，
+  阈值扫描证明不存在能分开的阈值。故 ``rho`` 在此**只作报告**。
 
-1. 从**空集**开始，候选按 (高优先级 optional, utility) 排序；
-2. 逐条尝试：把该弧加入当前集合 → 用**更新后的完整集合**重解式 (4) → 过三重门；
-   接受则更新集合，拒绝则记录原因；
-3. 最终自动结构线 **≤ max_selected（默认 4）**，0 条也是合法结果；
-4. 整组单独复验；
-5. 最终 MIQ/QEx 失败时**只回滚最后接受的一条完整可选弧**，至多重试一次。
+回滚语义（论文 §3.3 末）：最终 MIQ/QEx 失败时**只回滚最后接受的一条**完整可选弧。
+触发口径与判据共用 :func:`backend_regression`，避免准入与回滚两处口径分叉。
 
-三重门：
-
-- ``constraint_residual``：增广系统 `C Δx = d` 的残差（不一致 → 拒）；
-- ``correction_energy``：归一化修正能量 `ΔE / E₀`（E₀ = baseline 能量）；
-- ``jacobian_endpoint``：修正端点无退化/翻转（**关键门**），另报告线段最小行列式与 ρ_max。
-
-整数闭合（论文 §3.2 的 `C(Γ)n = d`）：已选弧成环时，环上所有 hard-feature 约束
-都是「相邻顶点坐标相等」，在割网格内恒可满足；只有**跨越 seam** 的环才会引入
-整数偏移。本模块检测已选集合中的环并累加沿线 mismatch 作为闭合残差，
-报告 ``closure_checked`` 以区分「检查过且通过」与「无法计算」。
+整数闭合（论文 §3.2 的 `C(Γ)n = d`）：见 :func:`cycle_closure`。它是**完整实现**
+（不再是筛查），但实测裁定为**尺寸调和条件而非准入判据**——格点只有
+``{floor(r_a), ceil(r_a)}`` 两个连续剩余类，对单条自闭合弧，可解与否由
+``floor(r_a) mod 4`` 决定，而它随密度漂移。故 :func:`enforce_closure` 默认不启用。
 """
 
 from __future__ import annotations
@@ -507,6 +501,48 @@ def rollback_last_accepted(
             row.get("state") == "mandatory" for row in kept_rows
         )
     return result, removed
+
+
+def enforce_closure(
+    arc_rows: Sequence[Mapping[str, Any]],
+    *,
+    closure_of: Any,
+    admitted_order: Sequence[str],
+) -> tuple[list[Mapping[str, Any]], dict[str, Any], list[str]]:
+    """可选闭合门：反复回滚**最后接受的**涉事弧，直到闭合成立或无可回滚。
+
+    ``closure_of(rows) -> closure`` 由调用方注入（它需要网格、尺寸场与 mismatch，
+    这些不该塞进本模块）。返回 ``(保留的行, 最终 closure, 被回滚的 arc_id 列表)``。
+
+    **为什么不是「有没有环就否决」**：`closure_checked=False`（缺 dump、缺场）时
+    本函数**不动任何弧**——判据无法评估时不假装有判据，与准入的域外处理一致。
+
+    终止性：每一轮从 ``arc_rows`` 里真的移掉一条弧，而涉事弧必然来自 ``arc_rows``
+    （``closure`` 就是按它们算的），所以要么闭合成立、要么涉事弧清空。
+    """
+
+    rows = list(arc_rows)
+    closure = dict(closure_of(rows))
+    rollbacks: list[str] = []
+    while (
+        closure.get("closure_checked") and not closure.get("closure_satisfied") and rows
+    ):
+        offenders = {
+            str(identifier)
+            for record in closure.get("cycle_records", ())
+            for identifier in record["arc_ids"]
+        }
+        # 按**准入顺序**取「最后接受的那条」，与 §3.3 的整弧回滚语义一致。
+        ordered = [
+            identifier for identifier in admitted_order if identifier in offenders
+        ]
+        if not ordered:
+            break
+        drop = ordered[-1]
+        rows = [row for row in rows if str(row.get("arc_id")) != drop]
+        rollbacks.append(drop)
+        closure = dict(closure_of(rows))
+    return rows, closure, rollbacks
 
 
 def detect_cycles(arcs: Sequence[dict[str, Any]]) -> list[list[str]]:

@@ -47,6 +47,7 @@ from weak_layout_pipeline.structural_lines.admission import (
     OracleAdmissionConfig,
     admit_oracle,
     cycle_closure,
+    enforce_closure,
     detect_cycles,
 )
 from weak_layout_pipeline.structural_lines.evidence import (
@@ -579,31 +580,15 @@ def select_miq_safe_arcs(
     closure = _closure_of(selected_rows)
 
     # 可选的闭合门。**默认关**（见 MiqSafeConfig.closure 的注释）：现有实测只有
-    # model4 上 2 条闭环弧，n=1 只能算佐证，没有资格否决弧。开启时只回滚
-    # **最后接受的**涉事弧，与 §3.3 的整弧回滚语义一致。
+    # model4 上 2 条闭环弧，n=1 只能算佐证，没有资格否决弧。逻辑本身在
+    # admission.enforce_closure 里（有独立测试），这里只负责开启它。
     closure_rollbacks: list[str] = []
     if settings.require_closure:
-        while (
-            closure.get("closure_checked")
-            and not closure.get("closure_satisfied")
-            and selected_rows
-        ):
-            offenders = {
-                str(identifier)
-                for record in closure.get("cycle_records", ())
-                for identifier in record["arc_ids"]
-            }
-            ordered = [
-                identifier
-                for identifier in admission.get("selected_arc_ids", ())
-                if identifier in offenders
-            ]
-            if not ordered:
-                break
-            drop = ordered[-1]
-            selected_rows = [row for row in selected_rows if str(row["arc_id"]) != drop]
-            closure_rollbacks.append(drop)
-            closure = _closure_of(selected_rows)
+        selected_rows, closure, closure_rollbacks = enforce_closure(
+            selected_rows,
+            closure_of=_closure_of,
+            admitted_order=list(admission.get("selected_arc_ids", ())),
+        )
 
     hard_edges = sorted(
         {

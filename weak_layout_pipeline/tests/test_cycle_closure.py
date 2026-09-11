@@ -20,6 +20,7 @@ from weak_layout_pipeline.structural_lines.admission import (
     corner_map,
     cycle_closure,
     detect_cycles,
+    enforce_closure,
     is_closed_chain,
     loop_holonomy,
 )
@@ -387,3 +388,98 @@ class TestLatticeGuard:
         assert not result["strict_relation_implemented"]
         assert "cap" in result["reason"]
         assert result["lattice_size"] == 2
+
+
+def _rows(*ids: str) -> list[dict]:
+    return [
+        {"arc_id": i, "arc": {"arc_id": i, "mesh_edges": [[0, 1]]}, "state": "optional"}
+        for i in ids
+    ]
+
+
+class TestEnforceClosure:
+    """可选闭合门：反复回滚**最后接受的**涉事弧，直到闭合成立或无可回滚。"""
+
+    @staticmethod
+    def _closure(unsatisfied_while: set[str], *, checked: bool = True) -> object:
+        """模拟：只要集合里还有 ``unsatisfied_while`` 的成员就不闭合。"""
+
+        def closure_of(rows):
+            present = {str(r["arc_id"]) for r in rows}
+            offenders = sorted(present & unsatisfied_while)
+            return {
+                "closure_checked": checked,
+                "closure_satisfied": not offenders,
+                "cycle_records": [{"arc_ids": offenders}] if offenders else [],
+            }
+
+        return closure_of
+
+    def test_satisfied_closure_leaves_everything_alone(self):
+        rows, closure, rolls = enforce_closure(
+            _rows("a", "b"),
+            closure_of=self._closure(set()),
+            admitted_order=["a", "b"],
+        )
+        assert [r["arc_id"] for r in rows] == ["a", "b"]
+        assert closure["closure_satisfied"]
+        assert rolls == []
+
+    def test_uncheckable_closure_does_not_drop_arcs(self):
+        """判据无法评估时不假装有判据——与准入的域外处理一致。"""
+
+        rows, _, rolls = enforce_closure(
+            _rows("a", "b"),
+            closure_of=self._closure({"a"}, checked=False),
+            admitted_order=["a", "b"],
+        )
+        assert [r["arc_id"] for r in rows] == ["a", "b"]
+        assert rolls == []
+
+    def test_drops_the_last_admitted_offender(self):
+        rows, closure, rolls = enforce_closure(
+            _rows("a", "b", "c"),
+            closure_of=self._closure({"a", "b"}),
+            admitted_order=["a", "b", "c"],
+        )
+        # b 比 a 后接受，所以先掉 b；掉完 b 仍有 a 涉事 -> 再掉 a
+        assert rolls == ["b", "a"]
+        assert [r["arc_id"] for r in rows] == ["c"]
+        assert closure["closure_satisfied"]
+
+    def test_admission_order_not_row_order_decides(self):
+        """「最后接受的」按准入顺序判定，不是按行在列表里的位置。"""
+
+        _, _, rolls = enforce_closure(
+            _rows("c", "a", "b"),
+            closure_of=self._closure({"a", "b"}),
+            admitted_order=["a", "b", "c"],
+        )
+        assert rolls == ["b", "a"]
+
+    def test_offenders_outside_the_rows_terminate(self):
+        """涉事弧若不在行里（不该发生），必须停下而不是空转。"""
+
+        rows, _, rolls = enforce_closure(
+            _rows("a"),
+            closure_of=self._closure({"ghost"}),
+            admitted_order=["ghost"],
+        )
+        assert [r["arc_id"] for r in rows] == ["a"]
+        assert rolls == []
+
+    def test_empty_rows_terminate(self):
+        rows, _, rolls = enforce_closure(
+            [], closure_of=self._closure({"a"}), admitted_order=["a"]
+        )
+        assert rows == []
+        assert rolls == []
+
+    def test_is_deterministic(self):
+        args = dict(
+            closure_of=self._closure({"a", "b"}), admitted_order=["a", "b", "c"]
+        )
+        first = enforce_closure(_rows("a", "b", "c"), **args)
+        second = enforce_closure(_rows("a", "b", "c"), **args)
+        assert [r["arc_id"] for r in first[0]] == [r["arc_id"] for r in second[0]]
+        assert first[2] == second[2]
