@@ -20,14 +20,17 @@
 | 2 | probe 能区分 baseline 与加入候选弧后的变化 | ✅（oracle 口径） |
 | 2 | 对已知 harmful 弧能发现风险 | ✅（quad 层退化） |
 | 2 | 对 helpful 弧不产生虚假退化结论 | ✅（oracle 口径；**ρ 判据口径不成立**） |
+| 2 | 所有阈值进入配置，不散落为不可追踪常量 | ✅ 全部在 `AdmissionConfig` / `OracleAdmissionConfig` / `ClosureConfig` 三个 dataclass 里（`min_margin`、`max_selected`、`max_lattice_size` 等）；`admission.py` 的模块注释明写这条约定 |
 | 3 | 选中集合 ≤ 4 条，0 条也合法 | ✅ |
 | 3 | 所有接受/拒绝都有可解释的数值原因 | ✅ |
 | 3 | 不再因自动 sharp 标记绕过安全门 | ✅ |
 | 3 | 最终集合相对成功 baseline 不新增退化 | ✅（口径为 quad 层 `sj_min`；UV 层口径不适用） |
-| 3 | **整数闭合 `C(Γ)n = d`** | ⚠️ **实现完成，但不能当准入判据**（见 §2.2） |
+| 3 | 算法在相同输入下完全确定 | ✅ 后端逐位可复现（同配置两次跑 `sj_min` 逐位一致；整条流水线的 `quad.obj` sha256 一致）；有确定性单测 |
+| 3 | **整数闭合 `C(Γ)n = d`**（*任务项，非验收项*） | ⚠️ **实现完成，但不能当准入判据**（见 §2.2） |
 | 4 | 输出密度为有限正数、满足 bounds/gradation/预算 | ✅ |
 | 4 | **尺寸变化能被 MIQ 输出的局部 quad scale 感知** | ⚠️ model4 可勾；model_tri **不可评估**（见 §2.4） |
 | 4 | 不能靠提高全局分辨率单独获得鲁棒性提升 | ✅ **实测支持**：gsize 31（909 quads）的 `sj_min`=−0.121 比 gsize 30（876）的 −0.033 **更差**，提高分辨率并不单调变好；但见 §2.5 的反面 |
+| 4 | 尺寸更新后完整 selected set 仍通过安全门 | ⚠️ **机制上通过，且 oracle 口径下环路已闭合**（accepted trial 的 `sj_min` 与最终 `metrics.json` 逐位相同）。但该门本身只判"相对 baseline 不退化"，不是质量保证 |
 
 ## 2. 四个必须知道的结论
 
