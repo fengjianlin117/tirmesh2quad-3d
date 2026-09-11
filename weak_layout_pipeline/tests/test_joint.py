@@ -449,3 +449,188 @@ def test_joint_backend_call_count_is_one_normally_and_two_with_fallback(
     assert fallback["backend_call_count"] <= 2
     assert fallback["fallback"]["triggered"]
     assert calls == ["primary", "fallback"]
+
+
+# --- miq-safe 回滚路径（此前完全没有测试，正是它藏住了那个 KeyError）---------
+
+
+def _fake_miq_safe_selection(arcs: list[dict[str, object]]) -> dict[str, object]:
+    """``select_miq_safe_arcs`` 的返回形状：只有 selection/audit/macro_graph。
+
+    这里刻意**不**带 ``admission`` 键 —— 那正是曾经让回滚路径 KeyError 的地方。
+    macro_graph 必须真的含这些弧：joint 会拿它重算 evidence 并按 arc_id 取行。
+    """
+
+    arc_ids = [str(arc["arc_id"]) for arc in arcs]
+    rows = [
+        {"arc_id": str(arc["arc_id"]), "arc": arc, "state": "optional"} for arc in arcs
+    ]
+    selection = {
+        "schema_version": "weak-layout.arc-selection.v2",
+        "stage": "miq_safe_coarse_layout",
+        "method": "miq-safe-coarse-layout",
+        "selected_arc_count": len(rows),
+        "selected_mandatory_count": 0,
+        "selected_optional_count": len(rows),
+        "selected_arc_ids": arc_ids,
+        "selected_arcs": rows,
+        "hard_edges": [[0, 1]],
+        "topology": {"edge_count": 1, "cycle_count": 0},
+        "warnings": [],
+    }
+    audit = {
+        "baseline_trial": {
+            "miq_returncode": 0,
+            "qex_returncode": 0,
+            "scaled_jacobian_min": -0.03,
+        },
+        "admission": {"selected_arc_ids": arc_ids},
+        "integer_closure": {"closure_checked": True, "cycles": 0},
+    }
+    return {"selection": selection, "audit": audit, "macro_graph": {"arcs": arcs}}
+
+
+def _fake_trial_runner(**_kwargs):
+    """reconcile_size_field 用的试跑器：总是通过，返回已接受的密度。"""
+
+    def run_trial(density):
+        return {
+            "miq_returncode": 0,
+            "qex_returncode": 0,
+            "scaled_jacobian_min": -0.02,
+            "failure_categories": [],
+        }
+
+    return run_trial
+
+
+def test_miq_safe_fallback_rolls_back_the_last_admitted_arc(
+    tetra: Mesh, field: DirectionField, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """论文 §3.3：最终 MIQ/QEx 失败时回滚**最后接受的那条**整弧。"""
+
+    import weak_layout_pipeline.pipeline.joint as joint
+
+    mesh_path = tmp_path / "tetra.obj"
+    write_obj(mesh_path, tetra)
+    raw_field = tmp_path / "field.txt"
+    np.savetxt(raw_field, np.column_stack((field.pd1, field.pd2)))
+    miq = tmp_path / "miq"
+    qex = tmp_path / "qex"
+    miq.write_text("stub", encoding="utf-8")
+    qex.write_text("stub", encoding="utf-8")
+    probe = tmp_path / "probe"
+    probe.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setattr(joint, "_environment", lambda: {"test": True})
+    monkeypatch.setattr(
+        joint,
+        "generate_structural_graph",
+        _fake_generation_factory(tetra, field, {"arcs": []}),
+    )
+    arcs = [_arc("arc-a", (0, 1)), _arc("arc-b", (1, 2))]
+    monkeypatch.setattr(
+        joint,
+        "generate_structural_graph",
+        _fake_generation_factory(tetra, field, {"arcs": arcs}),
+    )
+    monkeypatch.setattr(
+        joint,
+        "select_miq_safe_arcs",
+        lambda **_kwargs: _fake_miq_safe_selection(arcs),
+    )
+    monkeypatch.setattr(joint, "make_trial_runner", _fake_trial_runner)
+
+    seen: list[tuple[str, list[str]]] = []
+
+    def fail_then_pass(*, name, output, selection, **_kwargs):
+        seen.append((name, list(selection.get("selected_arc_ids", ()))))
+        if name == "primary":
+            return {
+                "name": name,
+                "hard_edges": "fake",
+                "backend": {
+                    "success": False,
+                    "miq": {"returncode": 7},
+                    "qex": {"returncode": None},
+                },
+                "evaluation": None,
+                "failure_categories": ["backend_miq"],
+                "success": False,
+            }
+        return _successful_attempt(output, name)
+
+    monkeypatch.setattr(joint, "_run_attempt", fail_then_pass)
+
+    result = joint.run_joint_pipeline(
+        mesh_path=mesh_path,
+        raw_field_path=raw_field,
+        output_dir=tmp_path / "miq_safe_fallback",
+        miq_executable=miq,
+        qex_executable=qex,
+        target_quads=16,
+        method="miq-safe-coarse-layout",
+        probe_executable=probe,
+    )
+
+    assert result["fallback"]["triggered"]
+    # 「最后接受的那条」是 arc-b，不是「最低 utility 的冲突弧」
+    assert result["fallback"]["removed_arc_id"] == "arc-b"
+    assert [name for name, _ in seen] == ["primary", "fallback"]
+    assert seen[-1][1] == ["arc-a"]
+
+
+def test_miq_safe_fallback_is_not_triggered_when_the_guard_holds(
+    tetra: Mesh, field: DirectionField, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """guard 指标相对 baseline 没退化时不得回滚（口径：相对退化，不是全门集）。"""
+
+    import weak_layout_pipeline.pipeline.joint as joint
+
+    mesh_path = tmp_path / "tetra.obj"
+    write_obj(mesh_path, tetra)
+    raw_field = tmp_path / "field.txt"
+    np.savetxt(raw_field, np.column_stack((field.pd1, field.pd2)))
+    miq = tmp_path / "miq"
+    qex = tmp_path / "qex"
+    probe = tmp_path / "probe"
+    for path in (miq, qex, probe):
+        path.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setattr(joint, "_environment", lambda: {"test": True})
+    monkeypatch.setattr(
+        joint,
+        "generate_structural_graph",
+        _fake_generation_factory(tetra, field, {"arcs": []}),
+    )
+    arcs = [_arc("arc-a", (0, 1)), _arc("arc-b", (1, 2))]
+    monkeypatch.setattr(
+        joint,
+        "generate_structural_graph",
+        _fake_generation_factory(tetra, field, {"arcs": arcs}),
+    )
+    monkeypatch.setattr(
+        joint,
+        "select_miq_safe_arcs",
+        lambda **_kwargs: _fake_miq_safe_selection(arcs),
+    )
+    monkeypatch.setattr(joint, "make_trial_runner", _fake_trial_runner)
+    monkeypatch.setattr(
+        joint,
+        "_run_attempt",
+        lambda *, name, output, **_kwargs: _successful_attempt(output, name),
+    )
+
+    result = joint.run_joint_pipeline(
+        mesh_path=mesh_path,
+        raw_field_path=raw_field,
+        output_dir=tmp_path / "miq_safe_ok",
+        miq_executable=miq,
+        qex_executable=qex,
+        target_quads=16,
+        method="miq-safe-coarse-layout",
+        probe_executable=probe,
+    )
+
+    assert not result["fallback"]["triggered"]
+    assert result["backend_call_count"] == 1

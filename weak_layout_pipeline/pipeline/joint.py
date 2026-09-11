@@ -36,7 +36,11 @@ from weak_layout_pipeline.pipeline.miq_safe import (
     select_miq_safe_arcs,
 )
 from weak_layout_pipeline.size_field.reconciled import reconcile_size_field
-from weak_layout_pipeline.structural_lines.admission import OracleAdmissionConfig
+from weak_layout_pipeline.structural_lines.admission import (
+    OracleAdmissionConfig,
+    backend_regression,
+    rollback_last_accepted,
+)
 from weak_layout_pipeline.structural_lines.evidence import compute_arc_evidence
 from weak_layout_pipeline.structural_lines.selection import (
     arc_utility,
@@ -316,9 +320,9 @@ def run_joint_pipeline(
         # 阶段4：尺寸场只在准入之后参与；在【该密度下】重跑 whole-set safety probe，
         # 恶化则沿阻尼阶梯把 rho 拉向 uniform（同时充任 trust region 之后的回滚）。
         started = time.perf_counter()
-        _admitted = list(
-            miq_safe_initial["audit"]["admission"]["selected_arc_ids"]
-        )
+        # 用**生效的** selection 而不是 admission 记录：闭合门（require_closure）
+        # 可能在准入之后又回滚掉几条弧，admission 里记的是回滚前的历史。
+        _admitted = [str(i) for i in final_selection.get("selected_arc_ids", ())]
         _arc_edges = {
             str(row["arc_id"]): [
                 tuple(int(v) for v in e) for e in row["arc"].get("mesh_edges", ())
@@ -355,11 +359,13 @@ def run_joint_pipeline(
         reconciled_dir.mkdir(parents=True, exist_ok=True)
         np.savetxt(
             reconciled_dir / "face_density.txt",
-            reconciliation["rho"], fmt="%.17g",
+            reconciliation["rho"],
+            fmt="%.17g",
         )
         np.savetxt(
             reconciled_dir / "face_size.txt",
-            reconciliation["rho"] * h0, fmt="%.17g",
+            reconciliation["rho"] * h0,
+            fmt="%.17g",
         )
         final_size = dict(final_size)
         final_size["directory"] = str(reconciled_dir.resolve())
@@ -404,54 +410,26 @@ def run_joint_pipeline(
             if miq_safe_config is not None
             else OracleAdmissionConfig().min_margin
         )
-        primary_quality = (primary.get("evaluation") or {}).get("quality") or {}
-        primary_value = primary_quality.get(guard_name)
-        baseline_value = baseline_trial.get(guard_name)
-        backend_ok = (
-            int(primary["backend"]["miq"]["returncode"]) == 0
-            and primary["backend"]["qex"].get("returncode") == 0
+        # 判据与回滚语义都在 admission 模块里，准入（admit_oracle）、尺寸调和
+        # （reconciled）、最终回滚三处共用同一份实现，避免口径分叉。
+        trigger, criterion = backend_regression(
+            primary,
+            baseline_trial=baseline_trial,
+            guard_metric=guard_name,
+            margin=margin,
         )
-        regressed = (not backend_ok) or (
-            primary_value is not None
-            and baseline_value is not None
-            and float(primary_value) < float(baseline_value) - float(margin)
-        )
-        fallback["criterion"] = {
-            "guard": guard_name,
-            "baseline": baseline_value,
-            "primary": primary_value,
-            "margin": margin,
-            "regressed": bool(regressed),
-        }
-        trigger = regressed
+        fallback["criterion"] = criterion
         removed = None
         fallback_selection = final_selection
         if trigger:
-            admitted = list(miq_safe_initial["admission"]["selected_arc_ids"])
-            if admitted:
-                removed = admitted[-1]
-                keep = set(admitted[:-1])
-                fallback_selection = dict(final_selection)
-                kept_rows = [
-                    row for row in final_selection.get("selected_arcs", ())
-                    if str(row["arc_id"]) in keep
-                ]
-                hard = sorted(
-                    {
-                        (int(e[0]), int(e[1]))
-                        for row in kept_rows
-                        for e in row["arc"].get("mesh_edges", ())
-                    }
-                )
-                fallback_selection.update(
-                    {
-                        "stage": "fallback",
-                        "selected_arcs": kept_rows,
-                        "selected_arc_ids": [str(r["arc_id"]) for r in kept_rows],
-                        "selected_arc_count": len(kept_rows),
-                        "hard_edges": [list(e) for e in hard],
-                    }
-                )
+            # 同上：回滚「最后接受的那条」要按**生效的**顺序取，而不是 admission
+            # 的历史记录。这里原来写的是 ``miq_safe_initial["admission"]``，但
+            # select_miq_safe_arcs 只返回 selection/audit/macro_graph，没有 admission
+            # 键 —— 即回滚路径一触发就 KeyError（既有 bug，已修）。
+            fallback_selection, removed = rollback_last_accepted(
+                final_selection,
+                [str(i) for i in final_selection.get("selected_arc_ids", ())],
+            )
     else:
         trigger = not primary["success"]
         removed = None

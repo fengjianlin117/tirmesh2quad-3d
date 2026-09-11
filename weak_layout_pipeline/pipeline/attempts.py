@@ -89,6 +89,9 @@ def run_attempt(
     return {
         "name": name,
         "hard_edges": str(hard_edges.resolve()),
+        # 后端输出目录一并返回：调用方需要读 miq_mismatch.txt 之类的侧车文件，
+        # 靠拼接 "<output>/backend/<name>" 太脆（name 里带计数器）。
+        "backend_dir": str(backend_dir.resolve()),
         "backend": backend,
         "evaluation": evaluation,
         "failure_categories": failures,

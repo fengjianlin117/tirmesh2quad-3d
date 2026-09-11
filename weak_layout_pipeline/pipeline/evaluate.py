@@ -56,9 +56,9 @@ def miq_metrics(directory: str | Path) -> dict[str, object]:
         "orientation_flips": int(
             np.count_nonzero(signed * orientation < -1e-12 * scale)
         ),
-        "singularities": int(np.count_nonzero(singular[:, 1]))
-        if singular.shape[1] >= 2
-        else 0,
+        "singularities": (
+            int(np.count_nonzero(singular[:, 1])) if singular.shape[1] >= 2 else 0
+        ),
         "seam_entries": int(np.count_nonzero(seams)) if len(seams) else 0,
     }
 
@@ -242,35 +242,56 @@ def field_alignment_metrics(
 
 
 def size_response_metrics(
-    source: Mesh, quad: Mesh, rho: np.ndarray, size: np.ndarray
+    source: Mesh,
+    quad: Mesh,
+    rho: np.ndarray,
+    size: np.ndarray,
+    *,
+    reference_rho: np.ndarray | None = None,
 ) -> dict[str, object]:
+    """逐边长度 / 局部目标尺寸：尺寸场有没有真的传到后端输出上。
+
+    ``reference_rho`` 用于**配对对照**：给一个 uniform / 无空间场的运行传入
+    另一运行（有空间场）的 ``rho``，让两次运行在**同一批空间区域**里被度量。
+    否则 uniform 运行自身的 ``rho ≡ 1``，三分位退化、spearman 恒为 ``None``，
+    根本无法与空间场运行对比。
+
+    传了 ``reference_rho`` 时：分箱与新增的 spearman 都用参考场，而 ``ratios``
+    仍然用本运行**自己的** ``size``（那才是本运行的保真度）；原有的
+    ``spearman_log_rho_vs_negative_log_edge_length`` 语义不变，仍按自身 ``rho``。
+    """
+
     _, lengths, face_ids = _edge_samples(source, quad)
     ratios = lengths / size[face_ids]
     log_density = np.log(rho[face_ids])
     negative_log_length = -np.log(np.maximum(lengths, 1e-30))
-    correlation = (
-        spearmanr(log_density, negative_log_length).statistic
-        if np.ptp(log_density) > 1.0e-14 and np.ptp(negative_log_length) > 1.0e-14
-        else math.nan
-    )
-    bins = np.asarray(np.quantile(rho[face_ids], [0, 1 / 3, 2 / 3, 1]), dtype=float)
+
+    def _spearman(log_values: np.ndarray) -> float:
+        if np.ptp(log_values) <= 1.0e-14 or np.ptp(negative_log_length) <= 1.0e-14:
+            return math.nan
+        return float(spearmanr(log_values, negative_log_length).statistic)
+
+    correlation = _spearman(log_density)
+
+    binned = np.asarray(rho if reference_rho is None else reference_rho, dtype=float)[
+        face_ids
+    ]
+    bins = np.asarray(np.quantile(binned, [0, 1 / 3, 2 / 3, 1]), dtype=float)
     regions: list[dict[str, object]] = []
     for index in range(3):
-        mask = (rho[face_ids] >= bins[index]) & (
-            rho[face_ids] <= bins[index + 1]
-            if index == 2
-            else rho[face_ids] < bins[index + 1]
+        mask = (binned >= bins[index]) & (
+            binned <= bins[index + 1] if index == 2 else binned < bins[index + 1]
         )
         regions.append(
             {
                 "rho_range": [float(bins[index]), float(bins[index + 1])],
                 "edge_count": int(mask.sum()),
-                "median_edge_length": float(np.median(lengths[mask]))
-                if mask.any()
-                else None,
+                "median_edge_length": (
+                    float(np.median(lengths[mask])) if mask.any() else None
+                ),
             }
         )
-    return {
+    report = {
         "definition": "actual unique quad edge length / local target size at the nearest source face",
         "ratio_median": float(np.median(ratios)),
         "ratio_p05": float(np.percentile(ratios, 5)),
@@ -278,11 +299,18 @@ def size_response_metrics(
         "log_ratio_rmse": float(
             np.sqrt(np.mean(np.log(np.maximum(ratios, 1e-30)) ** 2))
         ),
-        "spearman_log_rho_vs_negative_log_edge_length": float(correlation)
-        if np.isfinite(correlation)
-        else None,
+        "spearman_log_rho_vs_negative_log_edge_length": (
+            float(correlation) if np.isfinite(correlation) else None
+        ),
         "density_regions": regions,
+        "regions_binned_by": "own rho" if reference_rho is None else "reference_rho",
     }
+    if reference_rho is not None:
+        reference_correlation = _spearman(np.log(binned))
+        report["spearman_reference_rho_vs_negative_log_edge_length"] = (
+            float(reference_correlation) if np.isfinite(reference_correlation) else None
+        )
+    return report
 
 
 def _nearest_polyline_segment(
@@ -398,12 +426,12 @@ def structure_metrics(
         result[role] = {
             "sample_count": len(d),
             "coverage_within_h0": float(np.mean(d <= h0)) if len(d) else None,
-            "alignment_median_bbox": float(np.median(d) / bbox_diagonal(source))
-            if len(d)
-            else None,
-            "alignment_p95_bbox": float(np.percentile(d, 95) / bbox_diagonal(source))
-            if len(d)
-            else None,
+            "alignment_median_bbox": (
+                float(np.median(d) / bbox_diagonal(source)) if len(d) else None
+            ),
+            "alignment_p95_bbox": (
+                float(np.percentile(d, 95) / bbox_diagonal(source)) if len(d) else None
+            ),
             "edge_flow_angle_mean_degrees": float(a.mean()) if len(a) else None,
         }
     return result
