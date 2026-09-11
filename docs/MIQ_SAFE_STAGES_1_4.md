@@ -170,10 +170,26 @@ pytest -q structural_graph/tests weak_layout_pipeline/tests
 
 原始运行产物与逐阶段报告按仓库约定**不入库**，在仓库外：
 
-- `research_runs/pilot/阶段1_报告.md`（§8 强扰动复核）、`阶段3_报告.md`（§5 整数闭合、§8 回滚去重）、
-  `阶段4_报告.md`（§7 尺寸感应配对对照与消融）
-- `research_runs/pilot/size_response.json`、`size_response_modeltri.json`、`strong_retriangulation.json`
+**逐阶段报告**
+- `research_runs/pilot/阶段1_报告.md`（§8 强扰动复核、§8.6 独立复核记录）
+- `research_runs/pilot/阶段3_报告.md`（§5 整数闭合、§5.3b 跨网格复核、§8 回滚去重）
+- `research_runs/pilot/阶段4_报告.md`（§7 尺寸感应配对对照与消融、§7.2b 跨 gsize 更正、§7.3b gsize 敏感性）
+
+**原始数据（JSON）**
+| 文件 | 对应结论 |
+|---|---|
+| `closure_density_dependence.json` | §2.2 整数闭合随密度翻转（6/6） |
+| `size_response.json` / `size_response_modeltri.json` | §2.1 / §2.4（两个网格的 B0/B3/Ours） |
+| `size_response_g29.6.json` / `size_response_g29.8.json` | §2.1 跨 gsize 复核 |
+| `ablation_by_gsize.json` | §2.1 的 2 个有效配置汇总 |
+| `strong_retriangulation.json` | §2.3 强扰动重三角化 |
+| `gsize_sensitivity_uniform.json` | §2.5 gsize 敏感性 |
+| `criterion_survey.json` / `criterion_model4_deltas.json` | 准入判据的跨网格复核 |
+
+**其余**
+- `/root/code/工作纪要_阶段1-4.md`（工作记录：做了什么、没做到、我犯过的错与更正）
 - `/root/code/论文修订说明_Backend_Aware_Scaffolds.md`（给论文作者的逐节修订建议）
+- 各次实现的完整 run 目录：`model4_closure_wired/`、`modeltri_closure_wired/`、`model4_ours_g29.6/`、`model4_ours_g29.8/`
 
 ## 7. 未做
 
