@@ -86,11 +86,13 @@ model_tri：调和后 rho 近乎恒定（245 条边里 163 条落在 0.008 宽�
 - **既有 bug**：miq-safe 的回滚分支取 `miq_safe_initial["admission"]`，而该返回值只有
   `selection`/`audit`/`macro_graph` → 一触发就 `KeyError`。已修并补测试（**反向验证过**：
   退回修复即失败）。
-- `miq_safe.py` 删掉 334 行重复死代码（881 → 547 行），其中一份 `select_miq_safe_arcs`
+- `miq_safe.py` 删掉 334 行重复死代码（881 → 547 行；此后接入整数闭合等又增至 642 行），
+  其中一份 `select_miq_safe_arcs`
   引用了未定义变量、靠后一份同名定义遮蔽。
 - 环的游走未确定化导致 `d` 在 `d`/`−d` 间摇摆、闭合判定随存储顺序翻转。
 
-新增测试 50 个（含此前**零覆盖**的 miq-safe 回滚路径与闭合门）。全仓 **275 passed, 3 skipped**。
+新增测试 57 个（含此前**零覆盖**的 miq-safe 回滚路径、闭合门，以及 `size_response_metrics`）。
+全仓 **282 passed, 3 skipped**。
 
 ## 4. ⚠️ 后端二进制：请在自己的服务器上重建
 
