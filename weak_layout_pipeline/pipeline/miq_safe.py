@@ -550,6 +550,14 @@ def select_miq_safe_arcs(
     closure_face_size = np.full(
         mesh.face_count, float(h0) * float(settings.uniform_density_value)
     )
+    # mismatch 取自 **baseline 试跑**的后端输出，而不是当前入选集合那次试跑。
+    # 这不是省事，而是等价的：`cross_field_mismatch`（run_weak_layout_miq.cpp）
+    # 在调用 igl::miq(..., hardFeatures) **之前**由 combed PD1/PD2 算出，与 hard-edge
+    # 集合无关。2026-09-11 用数据核过：同一轮 oracle_001..007 七次试跑的
+    # miq_mismatch.txt **sha256 逐位相同**（aa3860a4…f985），而同期的
+    # miq_resolved_hard_features.tsv 从 26 字节涨到 184 字节。所以 baseline 的 dump
+    # 与任一 trial 的 dump 代表同一个继承场，用它判 Γ 的闭合是**精确**的。
+    # 该文件无表头，`load_mismatch` 会自动识别（已测）。
     backend_dir = counter.get("backend_dir")
     mismatch_path = Path(str(backend_dir)) / "miq_mismatch.txt" if backend_dir else None
 
