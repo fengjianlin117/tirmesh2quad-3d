@@ -60,7 +60,8 @@ B3 vs B0（只加弧）→ `sj_min` 几乎不动；Ours vs B3（只空间化尺�
 机理：碎片化网格上合并门被接缝挡住。
 
 **并且「空间位置更稳定」这半个说法结构上不可测**：macro 弧的边并集与 atomic **完全相同**，
-两者占同一片点集，差别只在"怎么切成弧"。`docs` 里的 macro 聚合应只按**可解释性/少量性**陈述。
+两者占同一片点集，差别只在"怎么切成弧"。因此论文里的 macro 聚合只应按
+**可解释性 / 少量性**陈述，不要声称重三角化鲁棒性。
 
 ### 2.4 尺寸感知只在 model4 上可评估
 
@@ -91,7 +92,34 @@ model_tri：调和后 rho 近乎恒定（245 条边里 163 条落在 0.008 宽�
 
 新增测试 42 个（含此前**零覆盖**的 miq-safe 回滚路径）。全仓 **268 passed, 3 skipped**。
 
-## 4. 怎么跑
+## 4. ⚠️ 后端二进制：请在自己的服务器上重建
+
+本分支**没有**改动仓库里的后端二进制——`backend/src/backend/full_miq/` 下的
+`run_qex_from_miq` 与 `run_miq_from_field_full` 已回退为上游版本，与你手上的一致。
+
+原因：开发机上 OpenMesh 是 **9.0**，而仓库自带的 `run_qex_from_miq` 需要
+`libOpenMeshCore.so.11.0`，在开发机上跑不起来，所以当时本地重编过。实测确认：
+
+```
+上游版 ldd -> libOpenMeshCore.so.11.0 => not found
+本地版 ldd -> libOpenMeshCore.so.9.0
+```
+
+把本地重编版推上去，等于交给你一个**在你服务器上跑不起来的二进制**，所以回退了。
+
+**你需要做的**：本分支新增了 `weak_layout_pipeline/backend/run_miq_probe.cpp`
+（阶段 2 的解析 probe），无论如何都要重建一次。构建脚本都在分支里：
+
+```bash
+LIBIGL_ROOT=<libigl> COMISO_ROOT=<CoMISo> bash weak_layout_pipeline/backend/build_backend.sh
+LIBIGL_ROOT=<libigl> COMISO_ROOT=<CoMISo> bash weak_layout_pipeline/backend/build_probe.sh
+```
+
+⚠️ **libigl 必须锁 v2.5.0**（含 comiso/miq）；新版 libigl main 已移除 comiso/miq，重编会失败。
+另注：`build_backend.sh` 原版接受 `COMISO_ROOT` 却只用于源文件路径、没加进 `-I`，
+导致 `<CoMISo/Config/config.hh>` 解析失败——本分支已修（`7f6ea27`）。
+
+## 5. 怎么跑
 
 ```bash
 cd /root/code/tirmesh2quad-3d
@@ -113,7 +141,7 @@ python -m weak_layout_pipeline.scripts.size_response --run <run 目录> --out <j
 pytest -q structural_graph/tests weak_layout_pipeline/tests
 ```
 
-## 5. 证据在哪
+## 6. 证据在哪
 
 原始运行产物与逐阶段报告按仓库约定**不入库**，在仓库外：
 
@@ -122,7 +150,7 @@ pytest -q structural_graph/tests weak_layout_pipeline/tests
 - `research_runs/pilot/size_response.json`、`size_response_modeltri.json`、`strong_retriangulation.json`
 - `/root/code/论文修订说明_Backend_Aware_Scaffolds.md`（给论文作者的逐节修订建议）
 
-## 6. 未做
+## 7. 未做
 
 - 论文正文尚未按修订说明修改（**论文由前端/论文作者负责**，本机只有 PDF、无源文件）
 - §2 的三个负面结论目前是**单 gsize、单次配置**（后端确定性，不是噪声，但仍是 n=1 的配置），
