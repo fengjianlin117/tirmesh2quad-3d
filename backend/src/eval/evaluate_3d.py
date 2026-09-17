@@ -4,7 +4,7 @@
 Metrics here target the 3D backend where the existing evaluator (XY projection)
 is not a faithful shape-quality oracle:
 
-  - quad planarity relative to mean quad edge length
+  - quad planarity relative to a centroid-aligned Newell plane and mean edge
   - 3D scaled Jacobian
   - sharp feature edge detection and quad-edge alignment
   - manifold / boundary topology
@@ -150,29 +150,27 @@ def quad_metrics(
     edge_lengths = np.linalg.norm(edges, axis=2)
     mean_edge = float(edge_lengths.mean())
 
-    # Planarity: max distance from a vertex to the plane of the other three,
-    # normalized by the quad's mean edge length.
+    # Planarity: maximum vertex distance to the centroid-aligned Newell
+    # plane, normalized by the quad's mean edge length. This definition is
+    # order-independent and matches the repository's structural evaluator.
     dists = []
     for q in pts:
-        qd = []
-        for i in range(4):
-            others = [j for j in range(4) if j != i]
-            a, b, c = q[others]
-            nrm = np.cross(b - a, c - a)
-            ln = np.linalg.norm(nrm)
-            if ln < 1e-14:
-                qd.append(0.0)
-            else:
-                qd.append(abs(np.dot(q[i] - a, nrm)) / ln)
-        dists.append(max(qd))
+        normal = np.sum(np.cross(q, np.roll(q, -1, axis=0)), axis=0)
+        normal_norm = np.linalg.norm(normal)
+        if normal_norm < 1e-14:
+            dists.append(float("inf"))
+            continue
+        normal /= normal_norm
+        centered = q - np.mean(q, axis=0)
+        dists.append(float(np.max(np.abs(centered @ normal))))
     dists = np.asarray(dists)
     planarity = dists / max(mean_edge, 1e-14)
 
-    # 3D scaled Jacobian: signed sine of each corner angle against the quad
-    # normal, bounded to [-1, 1].
+    # 3D scaled Jacobian: signed sine of each corner angle against the
+    # intrinsic Newell normal, bounded to [-1, 1].
     sj_min = np.empty(len(quads))
     for qi, q in enumerate(pts):
-        normal = np.cross(q[2] - q[0], q[3] - q[1])
+        normal = np.sum(np.cross(q, np.roll(q, -1, axis=0)), axis=0)
         nlen = np.linalg.norm(normal)
         if nlen < 1e-14:
             sj_min[qi] = 0.0

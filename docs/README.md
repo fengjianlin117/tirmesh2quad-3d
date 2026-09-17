@@ -12,6 +12,7 @@ Start here instead of searching across handover notes and historical reports.
 | [`HANDOVER.md`](HANDOVER.md) | Current branch, frozen experiments, known limitations, and server paths |
 | [`STRUCTURAL_GRAPH_ALGORITHM.md`](STRUCTURAL_GRAPH_ALGORITHM.md) | Structural Graph algorithm and invariants |
 | [`STRUCTURAL_GRAPH_KNOWN_ISSUES.md`](STRUCTURAL_GRAPH_KNOWN_ISSUES.md) | Confirmed Structural Graph limitations |
+| [`EVALUATION_GATES.md`](EVALUATION_GATES.md) | Hard validity, quality thresholds, and gain criteria |
 
 The weak-layout method has its own focused documents under
 [`weak_layout_pipeline/docs/`](../weak_layout_pipeline/docs/):

@@ -17,10 +17,10 @@ class AutoGSizePolicy:
     absolute_min: int = 12
     absolute_max: int = 512
     refinement_steps: int = 3
-    min_scaled_jacobian_p05: float = 0.25
-    max_planarity_p95: float = 0.15
-    max_field_mean_degrees: float = 15.0
-    min_hard_coverage: float = 0.90
+    min_scaled_jacobian_p05: float = 0.20
+    max_planarity_p95: float = 0.35
+    max_field_mean_degrees: float = 25.0
+    min_hard_coverage: float = 0.75
 
 
 def estimate_seed_gsize(face_count: int, policy: AutoGSizePolicy) -> int:

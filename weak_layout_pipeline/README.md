@@ -72,6 +72,20 @@ size-field change, exact backend argv and hashes, backend call count, fallback
 status, and categorized failures. Direct children of `research_runs/` are also
 appended to `research_runs/EXPERIMENT_INDEX.csv`.
 
+## Evaluation profiles
+
+The evaluator has two named profiles:
+
+- `moderate` is the default for research trials. It keeps topology, finite
+  geometry, inversion, UV, and basic quality checks, while allowing coarse
+  surface approximation and treating structural coverage as a diagnostic
+  rather than a veto.
+- `strict` retains the release thresholds for surface distance, planarity,
+  field alignment, and structural coverage.
+
+Every run records both its selected profile result and the strict result.
+The CLI exposes the choice through `--gate-profile`.
+
 ## Frozen comparisons
 
 `scripts/run_joint_experiments.py` runs without resolution search:

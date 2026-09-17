@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -24,6 +25,50 @@ from weak_layout_pipeline.pipeline.mesh import (
     triangle_geometry,
     unique_edges,
 )
+
+
+@dataclass(frozen=True)
+class GateProfile:
+    """Named acceptance thresholds for research and release evaluation."""
+
+    name: str
+    surface_p95_bbox: float
+    surface_max_bbox: float
+    minimum_scaled_jacobian: float
+    minimum_scaled_jacobian_p05: float
+    maximum_planarity_p95: float
+    maximum_field_mean_degrees: float
+    minimum_structure_coverage: float
+    gate_structure: bool
+    require_closed_topology: bool
+
+
+GATE_PROFILES = {
+    "strict": GateProfile(
+        name="strict",
+        surface_p95_bbox=1e-3,
+        surface_max_bbox=1e-2,
+        minimum_scaled_jacobian=0.0,
+        minimum_scaled_jacobian_p05=0.25,
+        maximum_planarity_p95=0.15,
+        maximum_field_mean_degrees=15.0,
+        minimum_structure_coverage=0.90,
+        gate_structure=True,
+        require_closed_topology=True,
+    ),
+    "moderate": GateProfile(
+        name="moderate",
+        surface_p95_bbox=2e-2,
+        surface_max_bbox=5e-2,
+        minimum_scaled_jacobian=0.0,
+        minimum_scaled_jacobian_p05=0.20,
+        maximum_planarity_p95=0.35,
+        maximum_field_mean_degrees=25.0,
+        minimum_structure_coverage=0.75,
+        gate_structure=False,
+        require_closed_topology=True,
+    ),
+}
 
 
 def _read_matrix(path: Path, header: bool = False) -> np.ndarray:
@@ -149,14 +194,21 @@ def surface_metrics(source: Mesh, quad: Mesh) -> dict[str, float]:
 
 
 def quality_metrics(quad: Mesh, source: Mesh | None = None) -> dict[str, float]:
-    """Return planarity and orientation-aware corner scaled Jacobians.
+    """Return planarity and robust corner scaled Jacobians.
 
-    When a source surface is available, its nearest face normal defines the
-    positive orientation.  This detects globally inverted faces as well as a
-    negative corner in a concave/bow-tie quad.
+    A single source normal at the quad centroid is ambiguous when the quad
+    crosses a sharp model edge.  The signed test therefore combines:
+
+    * the intrinsic Newell-normal orientation, which detects concave or
+      self-intersecting corners; and
+    * the best alignment against nearby source-face normals, which detects a
+      globally reversed winding without using the wrong side of a crease.
     """
     planarity = []
     jacobians = []
+    face_minima = []
+    intrinsic_jacobians = []
+    source_jacobians = []
     source_tree = None
     source_normals = None
     if source is not None:
@@ -168,27 +220,44 @@ def quality_metrics(quad: Mesh, source: Mesh | None = None) -> dict[str, float]:
             continue
         edge_lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
         scale = max(float(edge_lengths.mean()), 1e-30)
-        normal = np.cross(points[1] - points[0], points[2] - points[0])
+        normal = np.sum(np.cross(points, np.roll(points, -1, axis=0)), axis=0)
+        if np.linalg.norm(normal) <= 1e-30:
+            normal = np.cross(points[1] - points[0], points[2] - points[0])
         norm = max(float(np.linalg.norm(normal)), 1e-30)
+        normal = normal / norm
+        centered = points - points.mean(axis=0)
         planarity.append(
-            abs(float(np.dot(points[3] - points[0], normal / norm))) / scale
+            float(np.max(np.abs(centered @ normal))) / scale
         )
+        nearby_normals = np.empty((0, 3), dtype=float)
         if source_tree is not None and source_normals is not None:
-            reference = source_normals[int(source_tree.query(points.mean(axis=0))[1])]
-        else:
-            # Newell normal preserves the polygon's own declared orientation.
-            reference = np.sum(np.cross(points, np.roll(points, -1, axis=0)), axis=0)
-            reference /= max(float(np.linalg.norm(reference)), 1.0e-30)
-        for corner in range(4):
+            count = min(24, len(source_normals))
+            _, nearby_ids = source_tree.query(points.mean(axis=0), k=count)
+            nearby_normals = source_normals[
+                np.atleast_1d(nearby_ids).astype(int)
+            ]
+            if np.dot(nearby_normals, normal).max() < 0.0:
+                normal = -normal
+        for corner in range(len(points)):
             before = points[(corner - 1) % 4] - points[corner]
-            after = points[(corner + 1) % 4] - points[corner]
+            after = points[(corner + 1) % len(points)] - points[corner]
             cross = np.cross(after, before)
-            jacobians.append(
-                float(
-                    np.dot(cross, reference)
-                    / max(np.linalg.norm(before) * np.linalg.norm(after), 1e-30)
-                )
+            denominator = max(
+                np.linalg.norm(before) * np.linalg.norm(after), 1e-30
             )
+            intrinsic = float(np.dot(cross, normal) / denominator)
+            if len(nearby_normals):
+                source_aligned = max(
+                    float(np.dot(cross, candidate) / denominator)
+                    for candidate in nearby_normals
+                )
+            else:
+                source_aligned = intrinsic
+            intrinsic_jacobians.append(intrinsic)
+            source_jacobians.append(source_aligned)
+            corner_value = min(intrinsic, source_aligned)
+            jacobians.append(corner_value)
+        face_minima.append(min(jacobians[-4:]))
     p = np.asarray(planarity)
     j = np.asarray(jacobians)
     if not len(p) or not len(j):
@@ -200,7 +269,16 @@ def quality_metrics(quad: Mesh, source: Mesh | None = None) -> dict[str, float]:
             "scaled_jacobian_p05": -math.inf,
             "scaled_jacobian_mean": -math.inf,
             "inverted_or_concave_corners": 0,
+            "negative_quad_count": 0,
+            "nonpositive_quad_count": 0,
+            "intrinsic_scaled_jacobian_min": -math.inf,
+            "intrinsic_scaled_jacobian_p05": -math.inf,
+            "source_aligned_scaled_jacobian_min": -math.inf,
+            "source_aligned_scaled_jacobian_p05": -math.inf,
         }
+    intrinsic = np.asarray(intrinsic_jacobians)
+    source_aligned = np.asarray(source_jacobians)
+    face_values = np.asarray(face_minima)
     return {
         "planarity_mean": float(p.mean()),
         "planarity_p95": float(np.percentile(p, 95)),
@@ -209,6 +287,14 @@ def quality_metrics(quad: Mesh, source: Mesh | None = None) -> dict[str, float]:
         "scaled_jacobian_p05": float(np.percentile(j, 5)),
         "scaled_jacobian_mean": float(j.mean()),
         "inverted_or_concave_corners": int(np.count_nonzero(j <= 0.0)),
+        "negative_quad_count": int(np.count_nonzero(face_values < 0.0)),
+        "nonpositive_quad_count": int(np.count_nonzero(face_values <= 0.0)),
+        "intrinsic_scaled_jacobian_min": float(intrinsic.min()),
+        "intrinsic_scaled_jacobian_p05": float(np.percentile(intrinsic, 5)),
+        "source_aligned_scaled_jacobian_min": float(source_aligned.min()),
+        "source_aligned_scaled_jacobian_p05": float(
+            np.percentile(source_aligned, 5)
+        ),
     }
 
 
@@ -419,7 +505,14 @@ def evaluate_run(
     size: np.ndarray,
     h0: float,
     output: str | Path | None = None,
+    gate_profile: str = "moderate",
 ) -> dict[str, object]:
+    if gate_profile not in GATE_PROFILES:
+        raise ValueError(
+            f"unknown gate profile {gate_profile!r}; "
+            f"expected one of {sorted(GATE_PROFILES)}"
+        )
+    profile = GATE_PROFILES[gate_profile]
     source = load_obj(source_path)
     quad = load_obj(quad_path, require_triangles=False)
     report: dict[str, Any] = {
@@ -456,29 +549,104 @@ def evaluate_run(
             and topology["vertex_manifold"]
             and topology["degenerate_faces"] == 0
             and topology["duplicate_faces"] == 0
+            and (
+                topology["closed"]
+                or not profile.require_closed_topology
+            )
         ),
         "surface": bool(
-            surface["symmetric_p95_bbox"] <= 1e-3
-            and surface["symmetric_max_bbox"] <= 1e-2
+            surface["symmetric_p95_bbox"] <= profile.surface_p95_bbox
+            and surface["symmetric_max_bbox"] <= profile.surface_max_bbox
+        ),
+        "uv": bool(uv["near_zero_uv_faces"] == 0 and uv["orientation_flips"] == 0),
+        "structure": bool(
+            not profile.gate_structure
+            or structure_samples == 0
+            or (
+                structure_coverage
+                and min(structure_coverage) >= profile.minimum_structure_coverage
+            )
+        ),
+        "field": bool(
+            field_metrics["mean_degrees"] <= profile.maximum_field_mean_degrees
+        ),
+        "quality": bool(
+            quality["scaled_jacobian_min"] > profile.minimum_scaled_jacobian
+            and quality["scaled_jacobian_p05"]
+            >= profile.minimum_scaled_jacobian_p05
+            and quality["planarity_p95"] <= profile.maximum_planarity_p95
+        ),
+    }
+    strict_profile = GATE_PROFILES["strict"]
+    strict_category_gates = {
+        "topology": bool(
+            topology["pure_quad"]
+            and topology["connected"]
+            and topology["edge_manifold"]
+            and topology["vertex_manifold"]
+            and topology["degenerate_faces"] == 0
+            and topology["duplicate_faces"] == 0
+            and (
+                topology["closed"]
+                or not strict_profile.require_closed_topology
+            )
+        ),
+        "surface": bool(
+            surface["symmetric_p95_bbox"] <= strict_profile.surface_p95_bbox
+            and surface["symmetric_max_bbox"] <= strict_profile.surface_max_bbox
         ),
         "uv": bool(uv["near_zero_uv_faces"] == 0 and uv["orientation_flips"] == 0),
         "structure": bool(
             structure_samples == 0
-            or (structure_coverage and min(structure_coverage) >= 0.90)
+            or (
+                structure_coverage
+                and min(structure_coverage)
+                >= strict_profile.minimum_structure_coverage
+            )
         ),
-        "field": bool(field_metrics["mean_degrees"] <= 15.0),
+        "field": bool(
+            field_metrics["mean_degrees"]
+            <= strict_profile.maximum_field_mean_degrees
+        ),
         "quality": bool(
-            quality["scaled_jacobian_min"] > 0.0
-            and quality["scaled_jacobian_p05"] >= 0.25
-            and quality["planarity_p95"] <= 0.15
+            quality["scaled_jacobian_min"] > strict_profile.minimum_scaled_jacobian
+            and quality["scaled_jacobian_p05"]
+            >= strict_profile.minimum_scaled_jacobian_p05
+            and quality["planarity_p95"]
+            <= strict_profile.maximum_planarity_p95
         ),
     }
+    validity = {
+        "topology": category_gates["topology"],
+        "orientation": bool(
+            quality["scaled_jacobian_min"] > 0.0
+            and quality["inverted_or_concave_corners"] == 0
+        ),
+    }
+    report["gate_profile"] = profile.name
+    report["profile_thresholds"] = {
+        "surface_p95_bbox": profile.surface_p95_bbox,
+        "surface_max_bbox": profile.surface_max_bbox,
+        "minimum_scaled_jacobian": profile.minimum_scaled_jacobian,
+        "minimum_scaled_jacobian_p05": profile.minimum_scaled_jacobian_p05,
+        "maximum_planarity_p95": profile.maximum_planarity_p95,
+        "maximum_field_mean_degrees": profile.maximum_field_mean_degrees,
+        "minimum_structure_coverage": profile.minimum_structure_coverage,
+        "gate_structure": profile.gate_structure,
+        "require_closed_topology": profile.require_closed_topology,
+    }
+    report["validity"] = validity
     report["category_gates"] = category_gates
+    report["strict_category_gates"] = strict_category_gates
     report["failure_categories"] = [
         name for name, passed in category_gates.items() if not passed
     ]
+    report["strict_failure_categories"] = [
+        name for name, passed in strict_category_gates.items() if not passed
+    ]
     report["gates"] = dict(category_gates)
     report["success"] = all(category_gates.values())
+    report["strict_success"] = all(strict_category_gates.values())
     if output:
         Path(output).write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"

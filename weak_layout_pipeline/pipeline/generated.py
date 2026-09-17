@@ -176,6 +176,7 @@ def run_generated_pipeline(
     gsize_policy: AutoGSizePolicy | None = None,
     timeout_seconds: int = 7200,
     backend_singularities: str | Path | None = None,
+    gate_profile: str = "moderate",
 ) -> dict[str, object]:
     """Run the current generated-graph, adaptive-size, auto-gsize pipeline."""
 
@@ -213,6 +214,7 @@ def run_generated_pipeline(
             fitting=fitting,
             size_config=config,
             timeout_seconds=timeout_seconds,
+            gate_profile=gate_profile,
         )
 
     search = run_auto_gsize_search(
@@ -252,6 +254,7 @@ def run_generated_pipeline(
             "size_mode": "full",
             "density_argument": "each attempt's size_field/face_density.txt",
             "constraint_mode": "role-aware",
+            "gate_profile": gate_profile,
         },
         "gsize": {
             "mode": "automatic quality-gated search",

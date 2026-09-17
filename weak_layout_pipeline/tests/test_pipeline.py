@@ -14,7 +14,16 @@ from weak_layout_pipeline.direction_field.compatibility import audit_graph_compa
 from weak_layout_pipeline.pipeline.auto_gsize import AutoGSizePolicy, assess_candidate, coarse_gsize_candidates, estimate_seed_gsize, run_auto_gsize_search
 from weak_layout_pipeline.pipeline.cli import build_parser
 from weak_layout_pipeline.pipeline.fitting import Match, chain_is_continuous, should_rollback
-from weak_layout_pipeline.pipeline.mesh import Mesh, edge_topology, load_obj, triangle_geometry, unique_edges, write_obj
+from weak_layout_pipeline.pipeline.evaluate import GATE_PROFILES
+from weak_layout_pipeline.pipeline.mesh import (
+    Mesh,
+    SurfaceProjector,
+    edge_topology,
+    load_obj,
+    triangle_geometry,
+    unique_edges,
+    write_obj,
+)
 from weak_layout_pipeline.pipeline.run import final_success
 from weak_layout_pipeline.size_field.adaptive import SizeFieldConfig, _weighted_face_graph, build_size_field, distinct_arc_spacing, multi_source_distance
 from weak_layout_pipeline.structural_lines.roles import classify_roles
@@ -191,6 +200,39 @@ def test_final_success_requires_all_gates():
     assert final_success({"a": True, "b": True})
     assert not final_success({"a": True, "b": False})
     assert not final_success({})
+
+
+def test_moderate_gate_profile_is_less_strict_than_release_profile():
+    moderate = GATE_PROFILES["moderate"]
+    strict = GATE_PROFILES["strict"]
+    assert moderate.surface_p95_bbox >= strict.surface_p95_bbox
+    assert moderate.surface_max_bbox >= strict.surface_max_bbox
+    assert moderate.maximum_planarity_p95 >= strict.maximum_planarity_p95
+    assert moderate.maximum_field_mean_degrees >= strict.maximum_field_mean_degrees
+    assert moderate.minimum_structure_coverage <= strict.minimum_structure_coverage
+    assert not moderate.gate_structure
+    assert strict.gate_structure
+    assert moderate.require_closed_topology
+    assert strict.require_closed_topology
+
+
+def test_surface_projector_uses_exact_triangle_distance():
+    vertices = np.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [1.0, -1.0, 0.0],
+        ]
+    )
+    mesh = Mesh(vertices, np.asarray([[0, 1, 2], [3, 4, 5]]))
+    projected, distances = SurfaceProjector(mesh).project(
+        np.asarray([[9.0, 0.1, 0.0]])
+    )
+    assert distances[0] < 1e-12
+    assert np.allclose(projected[0], [9.0, 0.1, 0.0])
 
 
 def test_auto_gsize_schedule_and_quality_gate():

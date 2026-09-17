@@ -94,6 +94,7 @@ def run_joint_pipeline(
     config: JointConfig | None = None,
     timeout_seconds: int = 7200,
     command_line: list[str] | None = None,
+    gate_profile: str = "moderate",
 ) -> dict[str, Any]:
     """Run the fixed two-pass method and at most one conservative fallback."""
 
@@ -138,6 +139,7 @@ def run_joint_pipeline(
             "backend_fallback_calls_maximum": 1,
             "direction_field": "fixed",
             "random_seed": 0,
+            "gate_profile": gate_profile,
         },
         "target_quads": target,
         "gsize": backend_gsize,
@@ -278,6 +280,7 @@ def run_joint_pipeline(
         miq_executable=miq_executable,
         qex_executable=qex_executable,
         timeout_seconds=timeout_seconds,
+        gate_profile=gate_profile,
     )
     timing["backend_primary"] = time.perf_counter() - started
     attempts = [primary]
@@ -323,6 +326,7 @@ def run_joint_pipeline(
                 miq_executable=miq_executable,
                 qex_executable=qex_executable,
                 timeout_seconds=timeout_seconds,
+                gate_profile=gate_profile,
             )
             timing["backend_fallback"] = time.perf_counter() - started
             attempts.append(fallback_attempt)

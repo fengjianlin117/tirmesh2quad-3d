@@ -24,6 +24,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qex", required=True)
     parser.add_argument("--joint-config")
     parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument(
+        "--gate-profile",
+        choices=("moderate", "strict"),
+        default="moderate",
+        help="acceptance thresholds; strict is intended for final release audits",
+    )
     legacy = parser.add_argument_group("legacy and ablation options")
     legacy.add_argument("--legacy-auto-gsize", action="store_true")
     legacy.add_argument("--pd1"); legacy.add_argument("--pd2"); legacy.add_argument("--graph")
@@ -64,6 +70,7 @@ def main() -> int:
                 gsize_policy=policy,
                 timeout_seconds=args.timeout,
                 backend_singularities=args.backend_singularities,
+                gate_profile=args.gate_profile,
             )
         else:
             if args.target_quads is None and args.gsize is None:
@@ -89,6 +96,7 @@ def main() -> int:
                 gsize=args.gsize,
                 config=joint_config,
                 timeout_seconds=args.timeout,
+                gate_profile=args.gate_profile,
             )
         print(json.dumps({"output": str(Path(args.out).resolve()), "success": result["success"], "final": result["final"]}, indent=2))
         return 0 if result["success"] else 4
@@ -100,7 +108,7 @@ def main() -> int:
                           gsize=args.gsize, output_dir=args.out, miq_executable=args.miq, qex_executable=args.qex,
                           size_mode=args.size_mode, constraint_mode=args.constraint_mode, field_mode=args.field_mode,
                           fitting=args.fit, baseline_quad=args.baseline_quad, size_config=config,
-                          timeout_seconds=args.timeout)
+                          timeout_seconds=args.timeout, gate_profile=args.gate_profile)
     print(json.dumps({"output": str(Path(args.out).resolve()), "success": result["success"], "runtime_seconds": result["runtime_seconds"]}, indent=2))
     return 0 if result["success"] else 4
 

@@ -283,6 +283,29 @@ def test_signed_jacobian_detects_reversed_quad():
     assert quality_metrics(reversed_quad, source)["scaled_jacobian_min"] < 0.0
 
 
+def test_signed_jacobian_uses_correct_side_of_sharp_edge():
+    vertices = np.array(
+        [
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [-0.1, 0.0, 0.0],
+            [0.0, 0.1, -0.02],
+            [0.0, -0.1, -0.02],
+        ],
+        dtype=float,
+    )
+    source = Mesh(
+        vertices,
+        np.array([[0, 1, 2], [4, 5, 6]], dtype=int),
+    )
+    quad = Mesh(vertices[:4], np.array([[0, 1, 2, 3]], dtype=int))
+    metrics = quality_metrics(quad, source)
+    assert metrics["scaled_jacobian_min"] > 0.9
+    assert metrics["source_aligned_scaled_jacobian_min"] > 0.9
+
+
 def test_continuous_segment_query_is_exact_for_long_edge():
     starts = np.array([[-10.0, 0.0, 0.0], [9.8, 1.0, 0.0]])
     ends = np.array([[10.0, 0.0, 0.0], [10.0, 1.0, 0.0]])

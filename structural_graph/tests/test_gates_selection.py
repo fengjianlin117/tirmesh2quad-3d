@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
@@ -58,6 +59,36 @@ def test_topology_surface_and_quality_gates(tmp_path):
     quality = quality_metrics(quad_path)
     assert np.isclose(quality["scaled_jacobian"]["min"], 1.0)
     assert quality["planarity_normalized_by_mean_edge"]["max"] < 1e-12
+
+
+def test_gate3_has_an_exact_fallback_without_python_igl(tmp_path, monkeypatch):
+    triangles = []
+    for a, b, c, d in CUBE_QUADS:
+        triangles.extend([(a, b, c), (a, c, d)])
+    tri = load_triangle_obj(
+        write_obj(tmp_path / "fallback_tri.obj", CUBE_VERTICES, triangles)
+    )
+    quad_path = write_obj(tmp_path / "fallback_quad.obj", CUBE_VERTICES, CUBE_QUADS)
+    monkeypatch.setitem(sys.modules, "igl", None)
+    third = gate3(tri, quad_path, p95_threshold=1e-5, max_threshold=1e-4)
+    assert third["passed"], third
+
+
+def test_quality_planarity_uses_centered_fit_plane(tmp_path):
+    vertices = [
+        (0.0, 0.0, 0.2),
+        (1.0, 0.0, -0.2),
+        (1.0, 1.0, 0.2),
+        (0.0, 1.0, -0.2),
+    ]
+    path = write_obj(
+        tmp_path / "warped.obj",
+        vertices,
+        [(0, 1, 2, 3)],
+    )
+    quality = quality_metrics(path)
+    planarity = quality["planarity_normalized_by_mean_edge"]["max"]
+    assert 0.18 < planarity < 0.20
 
 
 def test_gate1_requires_a_valid_reference():

@@ -8,11 +8,14 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from ..core.io import ContractError, Mesh, canonical_edge
 from .uv import compatibility_key
 
 
+STRICT_SURFACE_THRESHOLDS = (1e-3, 1e-2)
+MODERATE_SURFACE_THRESHOLDS = (2e-2, 5e-2)
 SURFACE_THRESHOLDS = (
     (1e-5, 1e-4),
     (2e-5, 2e-4),
@@ -20,7 +23,8 @@ SURFACE_THRESHOLDS = (
     (1e-4, 1e-3),
     (2e-4, 2e-3),
     (5e-4, 5e-3),
-    (1e-3, 1e-2),
+    STRICT_SURFACE_THRESHOLDS,
+    MODERATE_SURFACE_THRESHOLDS,
 )
 
 
@@ -99,6 +103,92 @@ def _zero_face_set(diagnostics: dict[str, Any], *, label: str) -> set[int]:
         if any(value >= face_count for value in raw):
             raise ContractError(f"{label} zero_face_ids contains an out-of-range face")
     return set(raw)
+
+
+def _closest_point_on_triangle(
+    point: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+) -> np.ndarray:
+    ab = b - a
+    ac = c - a
+    ap = point - a
+    d1 = float(np.dot(ab, ap))
+    d2 = float(np.dot(ac, ap))
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a
+    bp = point - b
+    d3 = float(np.dot(ab, bp))
+    d4 = float(np.dot(ac, bp))
+    if d3 >= 0.0 and d4 <= d3:
+        return b
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        return a + (d1 / (d1 - d3)) * ab
+    cp = point - c
+    d5 = float(np.dot(ab, cp))
+    d6 = float(np.dot(ac, cp))
+    if d6 >= 0.0 and d5 <= d6:
+        return c
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        return a + (d2 / (d2 - d6)) * ac
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and d4 - d3 >= 0.0 and d5 - d6 >= 0.0:
+        return b + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (c - b)
+    denominator = 1.0 / (va + vb + vc)
+    return a + vb * denominator * ab + vc * denominator * ac
+
+
+def _nearest_mesh_points(
+    points: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    triangles = vertices[faces]
+    centroids = triangles.mean(axis=1)
+    radii = np.linalg.norm(
+        triangles - centroids[:, None, :], axis=2
+    ).max(axis=1)
+    maximum_radius = float(radii.max(initial=0.0))
+    tree = cKDTree(centroids)
+    closest_points = np.empty_like(points)
+    closest_ids = np.empty(len(points), dtype=np.int64)
+    distances = np.empty(len(points), dtype=np.float64)
+    for row, point in enumerate(points):
+        _, seed = tree.query(point, k=1)
+        seed = int(seed)
+        seed_point = _closest_point_on_triangle(
+            point,
+            triangles[seed, 0],
+            triangles[seed, 1],
+            triangles[seed, 2],
+        )
+        upper_bound = float(np.linalg.norm(point - seed_point))
+        candidates = tree.query_ball_point(
+            point, upper_bound + maximum_radius + 1e-12
+        )
+        candidates = sorted({seed, *(int(value) for value in candidates)})
+        best_distance = np.inf
+        best_point = seed_point
+        best_id = seed
+        for triangle_id in candidates:
+            triangle = triangles[triangle_id]
+            candidate_point = _closest_point_on_triangle(
+                point, triangle[0], triangle[1], triangle[2]
+            )
+            candidate_distance = float(
+                np.linalg.norm(candidate_point - point)
+            )
+            if candidate_distance < best_distance:
+                best_distance = candidate_distance
+                best_point = candidate_point
+                best_id = triangle_id
+        closest_points[row] = best_point
+        closest_ids[row] = best_id
+        distances[row] = best_distance
+    return closest_points, closest_ids, distances
 
 
 def gate1(
@@ -322,18 +412,13 @@ def topology_diagnostics(input_mesh: Mesh, output: PolygonMesh) -> dict[str, Any
 def _nearest_input_normal_flips(
     input_mesh: Mesh, output: PolygonMesh, output_normals: np.ndarray
 ) -> list[int]:
-    try:
-        import igl
-    except ImportError as exc:
-        raise RuntimeError("libigl Python bindings are required for exact gates") from exc
     centers = np.asarray(
         [np.mean(output.vertices[np.asarray(face)], axis=0) for face in output.faces],
         dtype=np.float64,
     )
-    _, nearest_faces, _ = igl.point_mesh_squared_distance(
+    _, nearest_faces, _ = _nearest_mesh_points(
         centers, input_mesh.vertices, input_mesh.faces
     )
-    nearest_faces = np.asarray(nearest_faces, dtype=np.int64).reshape(-1)
     dots = np.sum(output_normals * input_mesh.face_normals[nearest_faces], axis=1)
     return np.flatnonzero(dots < 0.0).astype(int).tolist()
 
@@ -494,15 +579,20 @@ def _surface_samples(vertices: np.ndarray, triangles: np.ndarray) -> _SurfaceSam
 def _distances_to_mesh(points: np.ndarray, vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     try:
         import igl
-    except ImportError as exc:
-        raise RuntimeError("libigl Python bindings are required for surface distance") from exc
-    squared, _, _ = igl.point_mesh_squared_distance(points, vertices, faces)
-    values = np.asarray(squared, dtype=np.float64).reshape(-1)
-    if values.shape != (len(points),) or not np.all(np.isfinite(values)):
-        raise RuntimeError("point-to-mesh distance returned invalid values")
-    if np.any(values < -np.finfo(np.float64).eps * 64.0):
-        raise RuntimeError("point-to-mesh squared distance is negative")
-    return np.sqrt(np.maximum(values, 0.0))
+    except ImportError:
+        igl = None
+    if igl is not None:
+        squared, _, _ = igl.point_mesh_squared_distance(points, vertices, faces)
+        values = np.asarray(squared, dtype=np.float64).reshape(-1)
+        if values.shape != (len(points),) or not np.all(np.isfinite(values)):
+            raise RuntimeError("point-to-mesh distance returned invalid values")
+        if np.any(values < -np.finfo(np.float64).eps * 64.0):
+            raise RuntimeError("point-to-mesh squared distance is negative")
+        return np.sqrt(np.maximum(values, 0.0))
+    _, _, values = _nearest_mesh_points(points, vertices, faces)
+    if not np.all(np.isfinite(values)):
+        raise RuntimeError("fallback point-to-mesh distance returned invalid values")
+    return values
 
 
 def _directional_surface_statistics(
@@ -679,8 +769,7 @@ def quality_metrics(quad_path: str | Path) -> dict[str, Any]:
             invalid_face_count += 1
         scaled_jacobian.append(min(corners))
         centered = p - np.mean(p, axis=0)
-        _, _, vh = np.linalg.svd(centered, full_matrices=False)
-        distances = np.abs(centered @ vh[-1])
+        distances = np.abs(centered @ normal)
         planarity.append(float(np.max(distances) / mean_edge))
     sj = np.asarray(scaled_jacobian)
     pl = np.asarray(planarity)

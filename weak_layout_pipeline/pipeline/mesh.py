@@ -162,16 +162,37 @@ class SurfaceProjector:
         self.centroids = self.triangles.mean(axis=1)
         self.tree = cKDTree(self.centroids)
         self.candidates = min(candidates, triangle_mesh.face_count)
+        # A centroid-radius bound makes the candidate query exact: a triangle
+        # farther than best_distance + its own radius cannot contain a closer
+        # point.  Using the global maximum radius only widens the candidate set.
+        self.maximum_vertex_radius = float(
+            np.linalg.norm(
+                self.triangles - self.centroids[:, None, :],
+                axis=2,
+            ).max(initial=0.0)
+        )
 
     def project(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         points = np.asarray(points, dtype=float)
-        _, ids = self.tree.query(points, k=self.candidates)
-        if self.candidates == 1:
-            ids = ids[:, None]
         output = np.empty_like(points)
         distances = np.empty(len(points), dtype=float)
         for row, point in enumerate(points):
-            candidates = [closest_point_on_triangle(point, self.triangles[int(i)]) for i in ids[row]]
+            _, seed = self.tree.query(point, k=1)
+            seed_id = int(seed)
+            seed_distance = float(
+                np.linalg.norm(point - self.centroids[seed_id])
+            )
+            radius = seed_distance + self.maximum_vertex_radius + 1e-12
+            candidate_ids = self.tree.query_ball_point(point, radius)
+            if not candidate_ids:
+                candidate_ids = [seed_id]
+            candidate_ids = sorted(
+                {seed_id, *(int(value) for value in candidate_ids)}
+            )
+            candidates = [
+                closest_point_on_triangle(point, self.triangles[index])
+                for index in candidate_ids
+            ]
             values = np.asarray(candidates)
             errors = np.linalg.norm(values - point, axis=1)
             best = int(np.argmin(errors))

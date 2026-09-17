@@ -43,6 +43,7 @@ def run_attempt(
     miq_executable: str | Path,
     qex_executable: str | Path,
     timeout_seconds: int,
+    gate_profile: str = "moderate",
 ) -> dict[str, Any]:
     """Write hard edges, invoke MIQ/QEx once, and evaluate its quad output."""
 
@@ -74,6 +75,7 @@ def run_attempt(
                 np.asarray(size_result["size"]),
                 h0,
                 backend_dir / "evaluation.json",
+                gate_profile=gate_profile,
             )
         except Exception as exc:  # Preserve malformed backend output as evidence.
             evaluation = {

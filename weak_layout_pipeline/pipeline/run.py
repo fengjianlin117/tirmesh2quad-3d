@@ -40,6 +40,7 @@ def run_pipeline(
     baseline_quad: str | Path | None = None,
     size_config: SizeFieldConfig | None = None,
     timeout_seconds: int = 1800,
+    gate_profile: str = "moderate",
 ) -> dict[str, object]:
     if constraint_mode not in {"role-aware", "legacy-all-hard"}:
         raise ValueError(f"unknown constraint mode: {constraint_mode}")
@@ -95,12 +96,23 @@ def run_pipeline(
     if backend["success"]:
         started = time.perf_counter()
         evaluation = evaluate_run(mesh_path, backend_dir / "quad.obj", backend_dir, field, roles,
-                                  size_result["rho"], size_result["size"], h0, output / "evaluation.json")
+                                  size_result["rho"], size_result["size"], h0, output / "evaluation.json",
+                                  gate_profile=gate_profile)
         timing["evaluation"] = time.perf_counter() - started
         if fitting:
             started = time.perf_counter()
             def evaluate(path):
-                return evaluate_run(mesh_path, path, backend_dir, field, roles, size_result["rho"], size_result["size"], h0)
+                return evaluate_run(
+                    mesh_path,
+                    path,
+                    backend_dir,
+                    field,
+                    roles,
+                    size_result["rho"],
+                    size_result["size"],
+                    h0,
+                    gate_profile=gate_profile,
+                )
             fit_report = fit_structures(source_path=mesh_path, quad_path=backend_dir / "quad.obj", roles=roles,
                                         h0=h0, output_dir=output / "fitting", evaluate=evaluate,
                                         face_size=size_result["size"], field=field)
@@ -123,7 +135,13 @@ def run_pipeline(
         "schema_version": "weak-layout.pipeline-run.v1",
         "inputs": {"mesh": str(Path(mesh_path).resolve()), "pd1": str(Path(pd1_path).resolve()),
                    "pd2": str(Path(pd2_path).resolve()), "graph": str(Path(graph_path).resolve()), "gsize": gsize},
-        "modes": {"size": size_mode, "constraint": constraint_mode, "field": field_mode, "fitting": fitting},
+        "modes": {
+            "size": size_mode,
+            "constraint": constraint_mode,
+            "field": field_mode,
+            "fitting": fitting,
+            "gate_profile": gate_profile,
+        },
         "size_config": asdict(config), "h0": h0, "h0_source": h0_source,
         "role_summary": roles["summary"], "compatibility_summary": {k: v for k, v in compatibility.items() if k != "arcs"},
         "backend": backend, "evaluation": final_eval, "fitting": fit_report,
