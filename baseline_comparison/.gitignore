@@ -1,0 +1,27 @@
+# --- experiment artifacts (never committed) ---
+runs/
+validation/
+tmp_bal/
+__pycache__/
+*.log
+*.tar.gz
+
+# --- external solver dependency (build locally or point LD_LIBRARY_PATH at it) ---
+highs-src/
+
+# --- stock Gurobi-based QuadWild (kept out; use quadwild-highs-src instead) ---
+quadwild-src/
+
+# --- git submodules (declared in each tree's .gitmodules; not vendored) ---
+quadwild-highs-src/libs/vcglib/
+quadwild-highs-src/libs/xfield_tracer/
+instant-meshes-src/ext/nanogui/
+instant-meshes-src/ext/tbb/
+instant-meshes-src/ext/pcg32/
+instant-meshes-src/ext/dset/
+instant-meshes-src/ext/pss/
+instant-meshes-src/ext_build/
+
+# --- built binaries (rebuild from source; see README) ---
+quadwild-highs-src/quadwild/quadwild
+instant-meshes-src/Instant Meshes
